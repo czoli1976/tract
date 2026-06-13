@@ -1,5 +1,21 @@
-use metal::{ComputePipelineState, MTLSize};
+use metal::{ComputeCommandEncoderRef, ComputePipelineState, MTLSize, NSUInteger};
 use tract_core::internal::TractResult;
+
+/// Dispatch `n` threads of a flat kernel in threadgroups as wide as `pipeline`
+/// allows, the last one non-uniform.
+///
+/// Only for kernels that index their work by `thread_position_in_grid` alone:
+/// one using `threadgroup_position_in_grid` needs one thread per group.
+pub fn dispatch_threads_1d(
+    encoder: &ComputeCommandEncoderRef,
+    pipeline: &ComputePipelineState,
+    n: usize,
+) {
+    let grid = MTLSize { width: n as NSUInteger, height: 1, depth: 1 };
+    let group_width = n.clamp(1, pipeline.max_total_threads_per_threadgroup() as usize);
+    let group = MTLSize { width: group_width as NSUInteger, height: 1, depth: 1 };
+    encoder.dispatch_threads(grid, group);
+}
 
 pub fn build_metal_size_for_shape(shape: &[usize]) -> MTLSize {
     match shape.len() {
