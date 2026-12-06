@@ -59,6 +59,8 @@ pub mod amx;
 #[cfg(target_arch = "x86_64")]
 pub mod amx_bf16;
 #[cfg(target_arch = "x86_64")]
+pub mod amx_panel;
+#[cfg(target_arch = "x86_64")]
 pub mod avxvnni;
 pub mod by_scalar;
 pub mod conv_w4;
