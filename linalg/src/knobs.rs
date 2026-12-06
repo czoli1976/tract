@@ -61,6 +61,13 @@ tract_data::declare_knob!(
 );
 
 tract_data::declare_knob!(
+    scopable TRACT_MMM_KERNEL,
+    Option<String>,
+    None,
+    "Pin matmul kernels by op name (`op=kernel` pairs, comma-separated). Unlisted ops keep normal dispatch. `avx512amx_mmm_f32_16x96` is the eight-tile AMX bf16 kernel and is not selected by TRACT_AMX_BF16."
+);
+
+tract_data::declare_knob!(
     TRACT_CPU_ISA,
     Option<String>,
     None,

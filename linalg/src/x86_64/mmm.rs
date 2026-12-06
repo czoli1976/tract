@@ -312,6 +312,21 @@ MMMExternKernel! { x86_64; avx512amx_mmm_f32_16x16<f32>(16,16)@(64,4) isa(X86_64
     boost(AMX_BF16_OPT_IN)
 }
 
+// Eight-tile AMX bf16 matmul, 16×96 f32. One ldtilecfg covers tmm0–tmm5 (C),
+// tmm6 (A, 16×32 bf16) and tmm7 (B, 32×16 bf16, streamed with tileloaddt1).
+// A is prefetched into L1 and reused across the six B tiles.
+//
+// NEVER_PREFERRED, and not named by the TRACT_AMX_BF16 tier: a plain f32
+// matmul stays on its AVX-512 / FMA kernel. An op opts in by name through
+// TRACT_MMM_KERNEL, which selects packing 1 (AmxBf16A[16] × Bf16K2[96]).
+// Packing 0 is the f32 loop the kernel tests run.
+#[cfg(tract_amx_bf16)]
+MMMExternKernel! { x86_64; avx512amx_mmm_f32_16x96<f32>(16, 96)@(64, 64) isa(X86_64Avx512f, X86_64AmxBf16)
+    packing[1] = f32f32_bf16 => |k| k.with_packing(PackedAmxBf16A::new(16), PackedBf16K2::new(96));
+
+    boost(|| crate::isa::NEVER_PREFERRED)
+}
+
 /// The zmm 16x16 kernel does 2x the work per inner iteration as the ymm 8x8, but that only
 /// becomes 2x the *throughput* on cores with two 512-bit FMA ports (Cascade Lake / Cooper Lake /
 /// Ice Lake-SP and later Xeons). On a single-512-FMA client core (Ice Lake-U / Tiger Lake /
@@ -960,5 +975,24 @@ mod tests {
         let large = Query::plain(DatumType::F32, Some(768), Some(256), Some(1));
         let (mmm, _, _) = dispatch.pick(&large).unwrap();
         assert_eq!(mmm.name(), avx512_mmm_f32_128x1.name.as_str());
+    }
+
+    /// The eight-tile bf16 kernel stays out of f32 dispatch. An op names it
+    /// through `TRACT_MMM_KERNEL`; that pin uses the bf16 packing, not the f32 fallback.
+    #[cfg(tract_amx_bf16)]
+    #[test]
+    fn eight_tile_amx_bf16_stays_off_the_f32_dispatch() {
+        if !crate::x86_64::amx_bf16::has_amx_bf16() {
+            return;
+        }
+        let dispatch = crate::MmmDispatch::native();
+        let query = Query::plain(DatumType::F32, Some(64), Some(128), Some(256));
+        let (picked, _, _) = dispatch.pick(&query).unwrap();
+        assert_ne!(picked.name(), avx512amx_mmm_f32_16x96.name.as_str());
+        let suitable = dispatch.suitable(&query);
+        let ix = crate::mmm::suitable_pinned(&suitable, avx512amx_mmm_f32_16x96.name.as_str())
+            .expect("16x96 suitable for f32");
+        assert_eq!(suitable[ix].1, 1);
+        assert!(suitable[ix].0.packings()[1].0.to_string().starts_with("AmxBf16A"));
     }
 }

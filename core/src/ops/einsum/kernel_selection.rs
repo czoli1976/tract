@@ -3,6 +3,8 @@
 use dyn_clone::clone_box;
 use tract_itertools::Itertools;
 use tract_linalg::block_quant::PackedBlockQuantFormat;
+use tract_linalg::mmm::kernel_pinned_for;
+use tract_linalg::mmm::suitable_pinned;
 use tract_linalg::mmm::{MMMInputFormat, Query, Suitable, pick_by_shape, retain_best};
 
 use crate::internal::*;
@@ -118,6 +120,11 @@ pub fn strategize(model: &TypedModel, node: &TypedNode, op: &EinSumMatMul) -> Tr
     let query = query(model, node, op)?;
     let mut suitable = tract_linalg::MmmDispatch::native().suitable(&query);
     ensure!(suitable.len() > 0);
+    if let Some(kernel) = kernel_pinned_for(&node.name)
+        && let Some(ix) = suitable_pinned(&suitable, &kernel)
+    {
+        return Ok(single_strat(suitable.swap_remove(ix)));
+    }
     // Only with `n` in hand: a symbolic `n` is what the packing-group reasoning below is for,
     // and it serves both roles at once, which a single pick cannot.
     if query.n.is_some()
