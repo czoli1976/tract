@@ -847,6 +847,9 @@ impl Conv {
             dil_h: self.pool_spec.dilation(0),
             pad_before_h: pads[0].pad_before,
             h_out: pads[0].convoluted,
+            scale: None,
+            shift: None,
+            relu: false,
         })
     }
 
