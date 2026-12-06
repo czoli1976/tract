@@ -117,6 +117,17 @@ Windows ABI:
     mov     rsi,    [rdi + 16]          // row stride
     mov     rbx,    [rdi + 24]          // col stride
 
+    // Same layout as 16x12: a row stride of 4 is 16 contiguous rows per column.
+    cmp     rsi,    4
+    jne     {{L}}store_strided
+    mov     r9,     r8
+    {% for i in range(8) %}
+    vmovups         [r9], zmm{{ i }}
+    add             r9, rbx
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_strided:
     // tops of cols
     lea     r9,     [ r8 + rbx ]
     lea     r10,    [ r8 + 2 * rbx ]
