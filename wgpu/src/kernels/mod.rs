@@ -71,6 +71,62 @@ tract_core::declare_knob!(
 );
 
 tract_core::declare_knob!(
+    TRACT_DISABLE_WGPU_GEMV_N_V4_K,
+    bool,
+    false,
+    "Keep n=1 products with k past the workgroup on scalar gemv_n. By default those products \
+     use gemv_n_v4 when the m axis is contiguous and four-aligned."
+);
+
+tract_core::declare_knob!(
+    TRACT_DISABLE_WGPU_COPY_VEC4,
+    bool,
+    false,
+    "Keep multi-D copies on the scalar kernel. By default a contiguous last axis that is a \
+     multiple of four is copied four values at a time."
+);
+
+tract_core::declare_knob!(
+    TRACT_DISABLE_WGPU_GLOBAL_MAX_POOL,
+    bool,
+    false,
+    "Keep a global max pool on the serial reduce. By default it is one cooperative workgroup per \
+     channel."
+);
+
+tract_core::declare_knob!(
+    TRACT_DISABLE_WGPU_POOL_VEC4,
+    bool,
+    false,
+    "Keep NCHW global pools on scalar loads. By default a spatial size that is a multiple of four \
+     is reduced four values at a time."
+);
+
+tract_core::declare_knob!(
+    TRACT_DISABLE_WGPU_CONV_1X1_GEMM,
+    bool,
+    false,
+    "Keep a packed NCHW 1x1 convolution on the implicit-GEMM conv kernel. By default it runs as a \
+     matmul, except where the conv would already split K."
+);
+
+tract_core::declare_knob!(
+    TRACT_DISABLE_WGPU_SOFTMAX_STRIDED,
+    bool,
+    false,
+    "Keep a large strided softmax on one thread per row. By default that case is a cooperative \
+     workgroup per row."
+);
+
+tract_core::declare_knob!(
+    scopable TRACT_DISABLE_WGPU_CONV_VEC4,
+    bool,
+    false,
+    "Keep the scalar tiled convolution for 1x1 layers whose reduction is contiguous. \
+     Read at dispatch."
+);
+
+tract_core::declare_knob!(
     scopable TRACT_WGPU_ALLOW_F16_ACCUMULATION,
     bool,
     false,
