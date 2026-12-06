@@ -200,6 +200,49 @@ mod sme_strided_store {
             .any(|k| tile_store_needs_n_contiguous(k.name(), k.nr()))
     }
 
+    fn m_of(model: &TypedModel) -> i64 {
+        let mm = model.nodes.iter().find_map(|n| n.op_as::<OptMatMul>()).expect("OptMatMul");
+        mm.c_m_axis.map(|ix| mm.c_fact.shape[ix].as_i64().expect("concrete m")).unwrap_or(1)
+    }
+
+    #[test]
+    fn short_m_predicate_follows_the_eager_pack() {
+        use super::super::einsum_matmul::short_m_stays;
+        assert!(short_m_stays(32, 27, 12544, 4, 2 << 20));
+        assert!(!short_m_stays(16, 576, 25600, 4, 2 << 20));
+        assert!(!short_m_stays(64, 64, 160, 4, 2 << 20));
+        assert!(!short_m_stays(32, 27, 12544, 4, usize::MAX));
+    }
+
+    /// 32×27×12544 keeps M when its eager B pack fits the lazy-A threshold.
+    #[test]
+    fn short_m_long_n_stays_untransposed() {
+        let bytes = 27u128 * 12544 * 4;
+        let limit = crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get();
+        if limit == usize::MAX || bytes > limit as u128 {
+            return;
+        }
+        assert_eq!(m_of(&optimize_mn(32, 27, 12544)), 32);
+    }
+
+    /// 16×576×25600 is the same shape with a B pack far past that threshold, so
+    /// the long side stays A and is packed a panel at a time.
+    #[test]
+    fn long_b_still_transposes() {
+        let bytes = 576u128 * 25600 * 4;
+        let limit = crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get();
+        if limit != usize::MAX && bytes <= limit as u128 {
+            return;
+        }
+        assert_eq!(m_of(&optimize_mn(16, 576, 25600)), 25600);
+    }
+
+    /// 64×64×160 is only 2.5× longer on N, which still transposes onto M.
+    #[test]
+    fn merely_longer_n_still_transposes() {
+        assert_eq!(m_of(&optimize_mn(64, 64, 160)), 160);
+    }
+
     /// m<n transposes so n is no longer innermost and m is. The f32 SME tile
     /// stores that direction; the i32 SME tile still must not.
     #[test]
