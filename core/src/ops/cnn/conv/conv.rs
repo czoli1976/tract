@@ -1254,6 +1254,9 @@ impl TypedOp for Conv {
                 }
             };
         }
+        if let Some(patch) = super::blocked_act::blocked_chain(model, node)? {
+            return Ok(Some(patch));
+        }
         pass!(declutter_stride_slice_to_downsample);
         pass!(declutter_as_einsum);
         pass!(declutter_channel_arithmetic_succ);

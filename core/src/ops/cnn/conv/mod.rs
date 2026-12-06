@@ -1,5 +1,6 @@
 mod block_quant;
 mod blocked;
+mod blocked_act;
 #[allow(clippy::module_inception)]
 mod conv;
 mod depth_wise;
