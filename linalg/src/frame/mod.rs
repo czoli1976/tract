@@ -64,5 +64,6 @@ pub mod silu;
 pub mod tanh;
 #[macro_use]
 pub mod weights;
+pub mod blocked_act;
 pub mod lazy_pack;
 pub mod strided_panel;

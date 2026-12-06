@@ -101,7 +101,7 @@ pub fn all_functions() -> Vec<String> {
                 })
             })
             .flat_map(|(in_dt, out_dt, n_cols, scaled, with_residual)| {
-                [false, true]
+                [None, Some(DatumType::F16), Some(DatumType::BF16)]
                     .into_iter()
                     .map(move |round| (in_dt, out_dt, n_cols, scaled, with_residual, round))
             })
@@ -114,7 +114,12 @@ pub fn all_functions() -> Vec<String> {
         BroadcastKind::ALL
             .into_iter()
             .flat_map(|brdcast| crate::kernels::CUDA_DT.into_iter().map(move |dt| (dt, brdcast)))
-            .flat_map(|(dt, brdcast)| ApplyRope.kernel_name(dt, brdcast).into_iter()),
+            .flat_map(|(dt, brdcast)| {
+                [dt, DatumType::F32].into_iter().map(move |cos_dt| (dt, cos_dt, brdcast))
+            })
+            .flat_map(|(dt, cos_dt, brdcast)| {
+                ApplyRope.kernel_name(dt, cos_dt, brdcast).into_iter()
+            }),
     );
 
     functions.extend(

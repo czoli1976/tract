@@ -350,7 +350,7 @@ fn try_make_metal_op(
     });
 
     let input_facts = source.node_input_facts(node.id)?;
-    rule_if!(input_facts.iter().all(|f| DeviceTensor::is_supported_dt(f.datum_type)));
+    rule_if!(input_facts.iter().all(|f| is_metal_dt(f.datum_type)));
 
     // Copy-based ops are fully generic (no backend-specific dispatch needed).
     if let Some(op) = tract_gpu::ops::copy_based::try_make_copy_based_op(source, node)? {
@@ -394,8 +394,8 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
             }
         }
         if let Some(conv) = node.op_as::<Conv>()
-            && input_facts.iter().all(|f| DeviceTensor::is_supported_dt(f.datum_type))
-            && matches!(input_facts[0].datum_type, DatumType::F16 | DatumType::F32)
+            && input_facts.iter().all(|f| is_metal_dt(f.datum_type))
+            && is_metal_float(input_facts[0].datum_type)
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -425,7 +425,8 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
             return sync_model_outputs_if_required(source, node, target, outlet_ids);
         }
         if let Some(op) = node.op_as::<Deconv>()
-            && GpuDeconv::is_supported(op, &input_facts)
+            && GpuDeconv::is_supported_layout(op, &input_facts)
+            && is_metal_float(input_facts[0].datum_type)
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -457,7 +458,7 @@ impl Translate<TypedFact, Box<dyn TypedOp>, TypedFact, Box<dyn TypedOp>> for Met
         }
         // Const: inline conversion, not a GPU op
         if let Some(op) = node.op_as::<Const>()
-            && DeviceTensor::is_supported_dt(op.val().datum_type())
+            && is_metal_dt(op.val().datum_type())
         {
             let device_inputs =
                 sync_inputs_if_required(target, node, mapping, DeviceSyncKind::ToDevice)?;
@@ -519,10 +520,25 @@ pub(crate) fn metal_cast_new(to: DatumType) -> Option<tract_gpu::ops::cast::GpuC
 }
 
 fn check_matmul_in_dts(in_facts: &[TypedFact]) -> bool {
-    MlxGemm.is_supported_dts(in_facts)
-        || MfaGemm.is_supported_dts(in_facts)
-        || GgmlGemm.is_supported_dts(in_facts)
+    let mut in_facts = in_facts.to_vec();
+    if let Some(ix) = mixed_bf16_operand(&in_facts) {
+        in_facts[ix] = TypedFact { datum_type: DatumType::F32, ..in_facts[ix].without_value() };
+    }
+    MlxGemm.is_supported_dts(&in_facts)
+        || MfaGemm.is_supported_dts(&in_facts)
+        || GgmlGemm.is_supported_dts(&in_facts)
         || GgmlGemm.is_supported_dts(&[in_facts[1].clone(), in_facts[0].clone()])
+}
+
+/// The bf16 operand of a product whose other operand is not plain bf16 (f32, f16, or
+/// block-quantized weights). No Metal GEMM mixes bf16 with another type, so that operand
+/// goes up to f32.
+fn mixed_bf16_operand(facts: &[TypedFact]) -> Option<usize> {
+    (0..2).find(|&ix| {
+        facts[ix].is_plain()
+            && kernels::is_metal_bf16(facts[ix].datum_type)
+            && (facts[1 - ix].datum_type != DatumType::BF16 || !facts[1 - ix].is_plain())
+    })
 }
 
 fn is_input_broadcast(facts: TVec<&TypedFact>) -> bool {
@@ -578,13 +594,40 @@ fn convert_matmul_to_metal(
                     metal_cast_new(acc).with_context(|| format!("No metal cast to {acc:?}"))?,
                     &[inputs[i]],
                 )?[0];
-                owned_facts[i].datum_type = acc;
+                owned_facts[i] = owned_facts[i].without_value();
+                owned_facts[i] = TypedFact { datum_type: acc, ..owned_facts[i].without_value() };
+            }
+        }
+    }
+    if let Some(ix) = mixed_bf16_operand(&owned_facts) {
+        inputs[ix] = target.wire_node(
+            format!("{}.cast_bf16_{ix}", node.name),
+            metal_cast_new(DatumType::F32).context("No metal cast to F32")?,
+            &[inputs[ix]],
+        )?[0];
+        owned_facts[ix] = owned_facts[ix].without_value();
+        owned_facts[ix] =
+            TypedFact { datum_type: DatumType::F32, ..owned_facts[ix].without_value() };
+    }
+
+    let resolved_gemm_impl = resolve_gemm_impl(gemm_impl, owned_facts.iter().collect())?;
+    // The ggml kernels, which take broadcast batches, have no bf16 variant.
+    if matches!(resolved_gemm_impl, MetalGemmImplKind::Ggml) {
+        for ix in 0..2 {
+            if owned_facts[ix].is_plain() && owned_facts[ix].datum_type == DatumType::BF16 {
+                inputs[ix] = target.wire_node(
+                    format!("{}.cast_bf16_{ix}", node.name),
+                    metal_cast_new(DatumType::F32).context("No metal cast to F32")?,
+                    &[inputs[ix]],
+                )?[0];
+                owned_facts[ix] = owned_facts[ix].without_value();
+                owned_facts[ix] =
+                    TypedFact { datum_type: DatumType::F32, ..owned_facts[ix].without_value() };
             }
         }
     }
     let mut input_facts: TVec<&TypedFact> = owned_facts.iter().collect();
 
-    let resolved_gemm_impl = resolve_gemm_impl(gemm_impl, input_facts.clone())?;
     if matches!(
         resolved_gemm_impl,
         MetalGemmImplKind::Mlx | MetalGemmImplKind::Mfa | MetalGemmImplKind::Mpp
@@ -804,4 +847,15 @@ fn bypass_host_axis_roundtrip(
     }
     patch.shunt_outside(model, node.id.into(), output)?;
     Ok(Some(patch))
+}
+
+/// Types Metal kernels compute on: the shared device types, and bf16 where the device compiles
+/// `bfloat`. Each op's own gate still decides whether it has a kernel for the type.
+/// F32, F16, or BF16 where the device compiles `bfloat`.
+pub(crate) fn is_metal_float(dt: DatumType) -> bool {
+    matches!(dt, DatumType::F16 | DatumType::F32) || kernels::is_metal_bf16(dt)
+}
+
+pub(crate) fn is_metal_dt(dt: DatumType) -> bool {
+    DeviceTensor::is_supported_dt(dt) || crate::kernels::is_metal_bf16(dt)
 }

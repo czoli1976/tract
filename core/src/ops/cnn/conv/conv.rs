@@ -1254,6 +1254,9 @@ impl TypedOp for Conv {
                 }
             };
         }
+        if let Some(patch) = super::blocked_act::blocked_chain(model, node)? {
+            return Ok(Some(patch));
+        }
         pass!(declutter_stride_slice_to_downsample);
         pass!(declutter_as_einsum);
         pass!(declutter_channel_arithmetic_succ);
@@ -1381,7 +1384,8 @@ impl TypedOp for Conv {
     ) -> TractResult<Option<TypedModelPatch>> {
         let input_fact = model.outlet_fact(node.inputs[0])?;
         if input_fact.datum_type == DatumType::BF16 {
-            return crate::ops::cast::wire_bf16_through_f32(model, node, self.clone()).map(Some);
+            return crate::ops::cast::wire_bf16_through_f32(model, node, self.clone(), &[])
+                .map(Some);
         }
         unsafe {
             if self.q_params.is_some() {
