@@ -224,7 +224,8 @@ impl PackedBf16K2 {
         PackedBf16K2 { r, align: 64 }
     }
     fn k_padded(&self, k: usize) -> usize {
-        k.div_ceil(2) * 2
+        // tdpbf16ps reads 32 bf16 along K. The tail pairs stay zero.
+        k.div_ceil(32) * 32
     }
     fn panel(&self, k: usize) -> usize {
         self.k_padded(k) * self.r * 2
@@ -306,7 +307,8 @@ impl MMMInputFormat for PackedBf16K2 {
         self.pack_view(t, k_axis, mn_axis)
     }
     fn k_alignment(&self) -> usize {
-        2
+        // One tdpbf16ps step. Short K is padded in `k_padded`.
+        32
     }
     fn r(&self) -> usize {
         self.r

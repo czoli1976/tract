@@ -9,6 +9,30 @@
 
 For normal usage we recommend adopting the **`tract` facade crate** (the public API at `api/rs`) instead of wiring `tract-core`, `tract-nnef`, `tract-onnx`, `tract-pulse`, `tract-cuda`, `tract-metal`, etc. directly. The facade exposes one stable surface — `nnef()`, `onnx()`, `runtime_for_name("cpu" | "gpu" | "gpu-or-cpu" | "cuda" | "metal" | ...)`, plus `Model`, `Runnable`, `State`, `Tensor`, `TDim`, and a `SetSymbols` transform builder — with all the backends curated behind it. `impl_ndarray_interop!()` (0.23.0-dev.5) keeps `ndarray` interop opt-in without leaking an `ndarray` version into the public API. Downstream code that pinned `tract-core` + `tract-onnx` directly can usually drop those deps in favour of `tract = "0.23"` and `use tract::prelude::*;`. Examples are now organised around this facade — see `examples/onnx-mobilenet-v2`, `examples/nnef-mobilenet-v2`, and `examples/causal_llm`.
 
+# 0.23.12 - unreleased
+
+### bf16
+
+- **bf16 is a first-class float type.** `DatumType::BF16` loads from safetensors (`BF16`), ONNX (`BFLOAT16`) and NNEF (`.dat` item type 0x0100), and is exposed in the API, the C header and the Python bindings (0x62). Models declared in bf16 run in bf16 as declared; converting from or to f32 is an explicit `float_precision` transform. bf16 and f16 promote to f32, not to each other. See [`doc/bf16.md`](doc/bf16.md).
+- **CUDA runs bf16 models on the device**, with f32 accumulation in matmuls, attention, norms, softmax and reductions: cuBLAS GEMMs and a bf16 matvec for decode-sized products, flash attention on the bf16 tensor cores (head dims 64, 80, 128 and 256; 40 and 160 unmasked), cuDNN convolutions, pools and group norm, and the element-wise, norm, softmax, rope and gather kernels. On a 5090, Mistral-Nemo 12B, Gemma-3 12B and Z-Image-Turbo run resident in bf16 within 1.2x of torch bf16, decode at torch speed or faster.
+- **The CPU runs bf16 models**: element-wise, binary, reduce, softmax, convolution, deconvolution and matmul evaluate through their f32 implementation and round once to bf16, so matmuls accumulate in f32. Metal and wgpu do not take bf16 yet: a bf16 model falls back to the CPU there.
+- **Transformer fusions accept bf16**: exporter-style decomposed attention is detected as Sdpa, split-half RoPE as ApplyRope, x·sigmoid(x) as SiLU, and the GPU RmsNorm rules fold the f32 upcast, the bf16 rounding, the scale and the residual add. CUDA folds the casts around an f32-table ApplyRope and replaces the NaN guard after the attention softmax on the device.
+- `--save-outputs-npz` writes bf16 outputs widened to f32, and `--allow-float-casts` feeds bf16 inputs from f32 bundles.
+- Fixes: CUDA's rotate_half ran one thread per block and failed past 65535 rows; a GEMM over an empty contraction left its output unwritten, and cuBLAS errors were dropped.
+
+### Named weights and lazy loading
+
+- **GPU runtimes stream named weights to the device.** CUDA reads a weight known by its name straight into pinned staging buffers sized to the weights uploaded (up to 64 MB each, two in flight), and wgpu writes it to the queue in pieces under the frame budget: the host never holds the whole weight, nor the whole model. The Nemotron 3.5 ASR encoder peaks at 0.75 GB of host memory on CUDA instead of 4.1 GB; Stable Diffusion 1.5 in the browser needs 580 MB of wasm memory instead of 3.45 GB.
+- **Every weight source reads lazily.** ONNX external tensors loaded with `lazy_external_data` are read from their file when needed, and NNEF reads the `.dat` weights of a directory or an uncompressed tar from their file on request (`Nnef::with_lazy_weights`, `--nnef-lazy-weights`). Small weights, and payloads that need decoding (block-quantized, bit-packed, strings), load as before.
+- **Lazy weights no longer cost speed.** A weight of at most `TRACT_EAGER_WEIGHT_MAX_BYTES` (64 KiB by default; 0 keeps every weight named, as when dumping a graph whose weights live elsewhere) is read when linked or loaded, so declutter folds biases and norm parameters as usual; the larger ones fold at codegen, once a GPU runtime has them on the device, so the prepared model is the one an eager load gives.
+- wgpu's Winograd convolutions compute their transformed weights while uploading them, one convolution at a time, instead of holding all of them, four times their kernels' size, on the host.
+- Constant folding also folds a consumer that shrinks a large constant shared with other consumers, such as a device slice of a weight, instead of computing it at every run.
+- Fixes: `cast_to_dt` returns an error on a weight it cannot read instead of panicking; a lazy scalar weight keeps its stored shape through axis changes; the CLI links named weights before decluttering.
+
+### Examples and web demos
+
+- The README points to [demo.tract.rs](https://demo.tract.rs), the browser demos built from the examples.
+
 # 0.23.11 - 2026-11-27
 
 ### Mixture of experts

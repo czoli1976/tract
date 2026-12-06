@@ -1,0 +1,880 @@
+// vim: set syntax=asm :
+//
+// Eight-tile AMX bf16 GEMM, 16 M-rows by 96 N-columns, f32 accumulators.
+//
+// One ldtilecfg (palette 1). Every tile is 16 rows by 64 bytes:
+//   tmm0..tmm5  C   six 16x16 f32 tiles, column groups of the 16x96 result
+//   tmm6        A   16 rows by 32 bf16, PackedAmxBf16A(16)
+//   tmm7        B   32 K by 16 N, one column group of PackedBf16K2(96)
+//
+// A is loaded with tileloadd and the next K-step is prefetched into L1, then
+// reused across the six B tiles. Each B tile is streamed with tileloaddt1.
+//
+// r13 is the 16x96 f32 accumulator (row-major, 64-byte aligned) for the whole
+// call. r14 is the mxcsr frame. Neither is reused as scratch.
+
+{% set nr = 96 %}
+{% set acc_row = nr * 4 %}
+{% set b_stride = nr * 4 %}
+{% set b_step = 16 * b_stride %}
+{% set acc_bytes = 16 * acc_row %}
+{% set frame_bytes = 64 + acc_bytes + 1024 %}
+
+{% if msvc %}
+
+_text segment
+avx512amx_mmm_f32_16x96_{{suffix}} proc
+
+{% else %}
+
+.intel_syntax noprefix
+.text
+.p2align 5
+.globl {{G}}avx512amx_mmm_f32_16x96_{{suffix}}
+{{G}}avx512amx_mmm_f32_16x96_{{suffix}}:
+.cfi_startproc
+
+{% endif %}
+
+    push        rbp
+    mov         rbp, rsp
+
+{% if family == "windows" %}
+    and rsp,-16
+    lea rsp,[rsp-160]
+    vmovaps [rsp], xmm6
+    vmovaps [rsp+16*1],xmm7
+    vmovaps [rsp+16*2],xmm8
+    vmovaps [rsp+16*3],xmm9
+    vmovaps [rsp+16*4],xmm10
+    vmovaps [rsp+16*5],xmm11
+    vmovaps [rsp+16*6],xmm12
+    vmovaps [rsp+16*7],xmm13
+    vmovaps [rsp+16*8],xmm14
+    vmovaps [rsp+16*9],xmm15
+
+    push        rdi
+    push        rsi
+
+    mov         rdi, rcx
+
+{% endif %}
+
+    push        rbx
+    push        r12
+    push        r13
+    push        r14
+    push        r15
+
+    sub         rsp, 8
+    stmxcsr     [rsp + 4]
+{% if msvc %}
+    mov         eax, 1FC0h
+{% else %}
+    mov         eax, 0x1FC0
+{% endif %}
+    mov         [rsp], eax
+    ldmxcsr     [rsp]
+    mov         r14, rsp
+
+    and         rsp, -64
+    sub         rsp, {{ frame_bytes }}
+    vpxor       xmm0, xmm0, xmm0
+    vmovdqu     [rsp     ], xmm0
+    vmovdqu     [rsp + 16], xmm0
+    vmovdqu     [rsp + 32], xmm0
+    vmovdqu     [rsp + 48], xmm0
+    mov         byte ptr [rsp], 1
+{% for i in range(0, 8) %}
+    mov         word ptr [rsp + {{ 16 + i * 2 }}], 64
+    mov         byte ptr [rsp + {{ 48 + i }}], 16
+{% endfor %}
+    ldtilecfg   [rsp]
+    lea         r13, [rsp + 64]
+
+{% include "dispatcher.j2" %}
+
+{{L}}clear:
+    vpxorq      zmm0, zmm0, zmm0
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}clear_loop:
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}clear_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}add_mat_mul:
+    mov         r12, [rdi + 32]
+    mov         rbx, [rdi + 24]
+    mov         rax, [rdi + 16]
+    mov         rcx, [rdi + 8]
+    test        rcx, rcx
+    jz          {{L}}non_linear_loop
+    cmp         r12, 1
+    je          {{L}}main_loop_bf16
+    test        r12, r12
+    jnz         {{L}}unsupported
+
+{{L}}main_loop_f32:
+    vmovups     zmm16, [rbx]
+    vmovups     zmm17, [rbx + 64]
+    vmovups     zmm18, [rbx + 128]
+    vmovups     zmm19, [rbx + 192]
+    vmovups     zmm20, [rbx + 256]
+    vmovups     zmm21, [rbx + 320]
+    mov         r10, r13
+    mov         r15, rax
+    mov         r11d, 16
+{{L}}f32_row:
+    vbroadcastss zmm31, dword ptr [r15]
+    vmovups     zmm0, [r10]
+    vfmadd231ps zmm0, zmm31, zmm16
+    vmovups     [r10], zmm0
+    vmovups     zmm0, [r10 + 64]
+    vfmadd231ps zmm0, zmm31, zmm17
+    vmovups     [r10 + 64], zmm0
+    vmovups     zmm0, [r10 + 128]
+    vfmadd231ps zmm0, zmm31, zmm18
+    vmovups     [r10 + 128], zmm0
+    vmovups     zmm0, [r10 + 192]
+    vfmadd231ps zmm0, zmm31, zmm19
+    vmovups     [r10 + 192], zmm0
+    vmovups     zmm0, [r10 + 256]
+    vfmadd231ps zmm0, zmm31, zmm20
+    vmovups     [r10 + 256], zmm0
+    vmovups     zmm0, [r10 + 320]
+    vfmadd231ps zmm0, zmm31, zmm21
+    vmovups     [r10 + 320], zmm0
+    add         r15, 4
+    add         r10, {{ acc_row }}
+    dec         r11d
+    jnz         {{L}}f32_row
+    add         rax, 64
+    add         rbx, {{ b_stride }}
+    dec         rcx
+    jnz         {{L}}main_loop_f32
+    jmp         {{L}}non_linear_loop
+
+{{L}}main_loop_bf16:
+    mov         r8, rcx
+    add         r8, 31
+    and         r8, -32
+    shl         r8, 1
+    add         rcx, 31
+    shr         rcx, 5
+    mov         r9, {{ b_stride }}
+    tilezero    tmm0
+    tilezero    tmm1
+    tilezero    tmm2
+    tilezero    tmm3
+    tilezero    tmm4
+    tilezero    tmm5
+
+{{L}}loop_k:
+    lea         r10, [rax + 64]
+    mov         r11d, 16
+{{L}}prefetch_a:
+    prefetcht0  [r10]
+    add         r10, r8
+    dec         r11d
+    jnz         {{L}}prefetch_a
+    tileloadd   tmm6, [rax + r8 * 1]
+    mov         r10, rbx
+    tileloaddt1 tmm7, [r10 + r9 * 1]
+    tdpbf16ps   tmm0, tmm6, tmm7
+    add         r10, 64
+    tileloaddt1 tmm7, [r10 + r9 * 1]
+    tdpbf16ps   tmm1, tmm6, tmm7
+    add         r10, 64
+    tileloaddt1 tmm7, [r10 + r9 * 1]
+    tdpbf16ps   tmm2, tmm6, tmm7
+    add         r10, 64
+    tileloaddt1 tmm7, [r10 + r9 * 1]
+    tdpbf16ps   tmm3, tmm6, tmm7
+    add         r10, 64
+    tileloaddt1 tmm7, [r10 + r9 * 1]
+    tdpbf16ps   tmm4, tmm6, tmm7
+    add         r10, 64
+    tileloaddt1 tmm7, [r10 + r9 * 1]
+    tdpbf16ps   tmm5, tmm6, tmm7
+    add         rax, 64
+    add         rbx, {{ b_step }}
+    dec         rcx
+    jnz         {{L}}loop_k
+
+    lea         r10, [r13 + {{ acc_bytes }}]
+    mov         r11, 64
+    tilestored  [r10 + r11 * 1], tmm0
+    mov         r15, r13
+    mov         rbx, r10
+    mov         eax, 16
+{{L}}spill0:
+    vmovups     zmm0, [r15]
+    vaddps      zmm0, zmm0, [rbx]
+    vmovups     [r15], zmm0
+    add         r15, {{ acc_row }}
+    add         rbx, 64
+    dec         eax
+    jnz         {{L}}spill0
+    tilestored  [r10 + r11 * 1], tmm1
+    lea         r15, [r13 + 64]
+    mov         rbx, r10
+    mov         eax, 16
+{{L}}spill1:
+    vmovups     zmm0, [r15]
+    vaddps      zmm0, zmm0, [rbx]
+    vmovups     [r15], zmm0
+    add         r15, {{ acc_row }}
+    add         rbx, 64
+    dec         eax
+    jnz         {{L}}spill1
+    tilestored  [r10 + r11 * 1], tmm2
+    lea         r15, [r13 + 128]
+    mov         rbx, r10
+    mov         eax, 16
+{{L}}spill2:
+    vmovups     zmm0, [r15]
+    vaddps      zmm0, zmm0, [rbx]
+    vmovups     [r15], zmm0
+    add         r15, {{ acc_row }}
+    add         rbx, 64
+    dec         eax
+    jnz         {{L}}spill2
+    tilestored  [r10 + r11 * 1], tmm3
+    lea         r15, [r13 + 192]
+    mov         rbx, r10
+    mov         eax, 16
+{{L}}spill3:
+    vmovups     zmm0, [r15]
+    vaddps      zmm0, zmm0, [rbx]
+    vmovups     [r15], zmm0
+    add         r15, {{ acc_row }}
+    add         rbx, 64
+    dec         eax
+    jnz         {{L}}spill3
+    tilestored  [r10 + r11 * 1], tmm4
+    lea         r15, [r13 + 256]
+    mov         rbx, r10
+    mov         eax, 16
+{{L}}spill4:
+    vmovups     zmm0, [r15]
+    vaddps      zmm0, zmm0, [rbx]
+    vmovups     [r15], zmm0
+    add         r15, {{ acc_row }}
+    add         rbx, 64
+    dec         eax
+    jnz         {{L}}spill4
+    tilestored  [r10 + r11 * 1], tmm5
+    lea         r15, [r13 + 320]
+    mov         rbx, r10
+    mov         eax, 16
+{{L}}spill5:
+    vmovups     zmm0, [r15]
+    vaddps      zmm0, zmm0, [rbx]
+    vmovups     [r15], zmm0
+    add         r15, {{ acc_row }}
+    add         rbx, 64
+    dec         eax
+    jnz         {{L}}spill5
+    jmp         {{L}}non_linear_loop
+
+{{L}}scalar_min:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}scalar_min_loop:
+    vminps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}scalar_min_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}scalar_max:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}scalar_max_loop:
+    vmaxps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}scalar_max_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}scalar_add:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}scalar_add_loop:
+    vaddps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}scalar_add_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}scalar_mul:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}scalar_mul_loop:
+    vmulps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}scalar_mul_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}scalar_sub:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}scalar_sub_loop:
+    vmovups     zmm0, [r10]
+    vsubps      zmm0, zmm31, zmm0
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}scalar_sub_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}scalar_sub_flipped:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}scalar_sub_flipped_loop:
+    vmovups     zmm0, [r10]
+    vsubps      zmm0, zmm0, zmm31
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}scalar_sub_flipped_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}leaky_relu:
+    vbroadcastss zmm31, dword ptr [rdi + 8]
+    vpxorq      zmm30, zmm30, zmm30
+    mov         r10, r13
+    mov         ecx, {{ acc_bytes // 64 }}
+{{L}}leaky_relu_loop:
+    vmovups     zmm0, [r10]
+    vmulps      zmm1, zmm0, zmm31
+    vcmpps      k1, zmm0, zmm30, 1
+    vblendmps   zmm0{k1}, zmm0, zmm1
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}leaky_relu_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_row_min:
+    mov         rax, [rdi + 8]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_row_min_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    mov         ecx, 6
+{{L}}per_row_min_col:
+    vminps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}per_row_min_col
+    dec         edx
+    jnz         {{L}}per_row_min_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_row_max:
+    mov         rax, [rdi + 8]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_row_max_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    mov         ecx, 6
+{{L}}per_row_max_col:
+    vmaxps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}per_row_max_col
+    dec         edx
+    jnz         {{L}}per_row_max_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_row_add:
+    mov         rax, [rdi + 8]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_row_add_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    mov         ecx, 6
+{{L}}per_row_add_col:
+    vaddps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}per_row_add_col
+    dec         edx
+    jnz         {{L}}per_row_add_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_row_mul:
+    mov         rax, [rdi + 8]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_row_mul_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    mov         ecx, 6
+{{L}}per_row_mul_col:
+    vmulps      zmm0, zmm31, [r10]
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}per_row_mul_col
+    dec         edx
+    jnz         {{L}}per_row_mul_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_row_sub:
+    mov         rax, [rdi + 8]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_row_sub_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    mov         ecx, 6
+{{L}}per_row_sub_col:
+    vmovups     zmm0, [r10]
+    vsubps      zmm0, zmm31, zmm0
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}per_row_sub_col
+    dec         edx
+    jnz         {{L}}per_row_sub_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_row_sub_flipped:
+    mov         rax, [rdi + 8]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_row_sub_flipped_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    mov         ecx, 6
+{{L}}per_row_sub_flipped_col:
+    vmovups     zmm0, [r10]
+    vsubps      zmm0, zmm0, zmm31
+    vmovaps     [r10], zmm0
+    add         r10, 64
+    dec         ecx
+    jnz         {{L}}per_row_sub_flipped_col
+    dec         edx
+    jnz         {{L}}per_row_sub_flipped_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_col_min:
+    mov         rax, [rdi + 8]
+    vmovups     zmm16, [rax]
+    vmovups     zmm17, [rax + 64]
+    vmovups     zmm18, [rax + 128]
+    vmovups     zmm19, [rax + 192]
+    vmovups     zmm20, [rax + 256]
+    vmovups     zmm21, [rax + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_col_min_row:
+    vminps      zmm0, zmm16, [r10]
+    vmovaps     [r10], zmm0
+    vminps      zmm0, zmm17, [r10 + 64]
+    vmovaps     [r10 + 64], zmm0
+    vminps      zmm0, zmm18, [r10 + 128]
+    vmovaps     [r10 + 128], zmm0
+    vminps      zmm0, zmm19, [r10 + 192]
+    vmovaps     [r10 + 192], zmm0
+    vminps      zmm0, zmm20, [r10 + 256]
+    vmovaps     [r10 + 256], zmm0
+    vminps      zmm0, zmm21, [r10 + 320]
+    vmovaps     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}per_col_min_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_col_max:
+    mov         rax, [rdi + 8]
+    vmovups     zmm16, [rax]
+    vmovups     zmm17, [rax + 64]
+    vmovups     zmm18, [rax + 128]
+    vmovups     zmm19, [rax + 192]
+    vmovups     zmm20, [rax + 256]
+    vmovups     zmm21, [rax + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_col_max_row:
+    vmaxps      zmm0, zmm16, [r10]
+    vmovaps     [r10], zmm0
+    vmaxps      zmm0, zmm17, [r10 + 64]
+    vmovaps     [r10 + 64], zmm0
+    vmaxps      zmm0, zmm18, [r10 + 128]
+    vmovaps     [r10 + 128], zmm0
+    vmaxps      zmm0, zmm19, [r10 + 192]
+    vmovaps     [r10 + 192], zmm0
+    vmaxps      zmm0, zmm20, [r10 + 256]
+    vmovaps     [r10 + 256], zmm0
+    vmaxps      zmm0, zmm21, [r10 + 320]
+    vmovaps     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}per_col_max_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_col_add:
+    mov         rax, [rdi + 8]
+    vmovups     zmm16, [rax]
+    vmovups     zmm17, [rax + 64]
+    vmovups     zmm18, [rax + 128]
+    vmovups     zmm19, [rax + 192]
+    vmovups     zmm20, [rax + 256]
+    vmovups     zmm21, [rax + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_col_add_row:
+    vaddps      zmm0, zmm16, [r10]
+    vmovaps     [r10], zmm0
+    vaddps      zmm0, zmm17, [r10 + 64]
+    vmovaps     [r10 + 64], zmm0
+    vaddps      zmm0, zmm18, [r10 + 128]
+    vmovaps     [r10 + 128], zmm0
+    vaddps      zmm0, zmm19, [r10 + 192]
+    vmovaps     [r10 + 192], zmm0
+    vaddps      zmm0, zmm20, [r10 + 256]
+    vmovaps     [r10 + 256], zmm0
+    vaddps      zmm0, zmm21, [r10 + 320]
+    vmovaps     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}per_col_add_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_col_mul:
+    mov         rax, [rdi + 8]
+    vmovups     zmm16, [rax]
+    vmovups     zmm17, [rax + 64]
+    vmovups     zmm18, [rax + 128]
+    vmovups     zmm19, [rax + 192]
+    vmovups     zmm20, [rax + 256]
+    vmovups     zmm21, [rax + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_col_mul_row:
+    vmulps      zmm0, zmm16, [r10]
+    vmovaps     [r10], zmm0
+    vmulps      zmm0, zmm17, [r10 + 64]
+    vmovaps     [r10 + 64], zmm0
+    vmulps      zmm0, zmm18, [r10 + 128]
+    vmovaps     [r10 + 128], zmm0
+    vmulps      zmm0, zmm19, [r10 + 192]
+    vmovaps     [r10 + 192], zmm0
+    vmulps      zmm0, zmm20, [r10 + 256]
+    vmovaps     [r10 + 256], zmm0
+    vmulps      zmm0, zmm21, [r10 + 320]
+    vmovaps     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}per_col_mul_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_col_sub:
+    mov         rax, [rdi + 8]
+    vmovups     zmm16, [rax]
+    vmovups     zmm17, [rax + 64]
+    vmovups     zmm18, [rax + 128]
+    vmovups     zmm19, [rax + 192]
+    vmovups     zmm20, [rax + 256]
+    vmovups     zmm21, [rax + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_col_sub_row:
+    vmovups     zmm0, [r10]
+    vsubps      zmm0, zmm16, zmm0
+    vmovaps     [r10], zmm0
+    vmovups     zmm0, [r10 + 64]
+    vsubps      zmm0, zmm17, zmm0
+    vmovaps     [r10 + 64], zmm0
+    vmovups     zmm0, [r10 + 128]
+    vsubps      zmm0, zmm18, zmm0
+    vmovaps     [r10 + 128], zmm0
+    vmovups     zmm0, [r10 + 192]
+    vsubps      zmm0, zmm19, zmm0
+    vmovaps     [r10 + 192], zmm0
+    vmovups     zmm0, [r10 + 256]
+    vsubps      zmm0, zmm20, zmm0
+    vmovaps     [r10 + 256], zmm0
+    vmovups     zmm0, [r10 + 320]
+    vsubps      zmm0, zmm21, zmm0
+    vmovaps     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}per_col_sub_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}per_col_sub_flipped:
+    mov         rax, [rdi + 8]
+    vmovups     zmm16, [rax]
+    vmovups     zmm17, [rax + 64]
+    vmovups     zmm18, [rax + 128]
+    vmovups     zmm19, [rax + 192]
+    vmovups     zmm20, [rax + 256]
+    vmovups     zmm21, [rax + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}per_col_sub_flipped_row:
+    vmovups     zmm0, [r10]
+    vsubps      zmm0, zmm0, zmm16
+    vmovaps     [r10], zmm0
+    vmovups     zmm0, [r10 + 64]
+    vsubps      zmm0, zmm0, zmm17
+    vmovaps     [r10 + 64], zmm0
+    vmovups     zmm0, [r10 + 128]
+    vsubps      zmm0, zmm0, zmm18
+    vmovaps     [r10 + 128], zmm0
+    vmovups     zmm0, [r10 + 192]
+    vsubps      zmm0, zmm0, zmm19
+    vmovaps     [r10 + 192], zmm0
+    vmovups     zmm0, [r10 + 256]
+    vsubps      zmm0, zmm0, zmm20
+    vmovaps     [r10 + 256], zmm0
+    vmovups     zmm0, [r10 + 320]
+    vsubps      zmm0, zmm0, zmm21
+    vmovaps     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}per_col_sub_flipped_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}load_tile:
+    mov         r8, [rdi + 8]
+    mov         ecx, {{ nr }}
+    mov         r10, r13
+{{L}}load_col:
+    vmovups     zmm0, [r8]
+    lea         r15, [r13 + {{ acc_bytes }}]
+    vmovups     [r15], zmm0
+    mov         eax, 16
+    mov         r11, r10
+    mov         rbx, r15
+{{L}}load_elem:
+    mov         edx, [rbx]
+    mov         [r11], edx
+    add         rbx, 4
+    add         r11, {{ acc_row }}
+    dec         eax
+    jnz         {{L}}load_elem
+    add         r8, 64
+    add         r10, 4
+    dec         ecx
+    jnz         {{L}}load_col
+    jmp         {{L}}non_linear_loop
+
+{{L}}add_unicast:
+    mov         r10, [rdi + 8]
+    mov         rsi, [rdi + 16]
+    mov         rbx, [rdi + 24]
+    mov         r8, [rdi + 32]
+    cmp         r8, 4
+    jne         {{L}}unsupported
+    mov         eax, ebx
+    vmovd       xmm29, eax
+    vpbroadcastd zmm29, xmm29
+    vpmulld     zmm29, zmm29, [rip + {{L}}lane_indices]
+    mov         r11, r13
+    mov         edx, 16
+{{L}}unicast_row:
+    mov         r12, r10
+    mov         r15, r11
+    mov         ecx, 6
+{{L}}unicast_group:
+    mov         eax, 0xFFFF
+    kmovw       k1, eax
+    vpgatherdd  zmm0{k1}, [r12 + zmm29]
+    vaddps      zmm0, zmm0, [r15]
+    vmovups     [r15], zmm0
+    mov         rax, rbx
+    shl         rax, 4
+    add         r12, rax
+    add         r15, 64
+    dec         ecx
+    jnz         {{L}}unicast_group
+    add         r10, rsi
+    add         r11, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}unicast_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}add_row_col_products:
+    mov         rax, [rdi + 8]
+    mov         rbx, [rdi + 16]
+    vmovups     zmm16, [rbx]
+    vmovups     zmm17, [rbx + 64]
+    vmovups     zmm18, [rbx + 128]
+    vmovups     zmm19, [rbx + 192]
+    vmovups     zmm20, [rbx + 256]
+    vmovups     zmm21, [rbx + 320]
+    mov         r10, r13
+    mov         edx, 16
+{{L}}row_col_row:
+    vbroadcastss zmm31, dword ptr [rax]
+    add         rax, 4
+    vmovups     zmm0, [r10]
+    vfmadd231ps zmm0, zmm31, zmm16
+    vmovups     [r10], zmm0
+    vmovups     zmm0, [r10 + 64]
+    vfmadd231ps zmm0, zmm31, zmm17
+    vmovups     [r10 + 64], zmm0
+    vmovups     zmm0, [r10 + 128]
+    vfmadd231ps zmm0, zmm31, zmm18
+    vmovups     [r10 + 128], zmm0
+    vmovups     zmm0, [r10 + 192]
+    vfmadd231ps zmm0, zmm31, zmm19
+    vmovups     [r10 + 192], zmm0
+    vmovups     zmm0, [r10 + 256]
+    vfmadd231ps zmm0, zmm31, zmm20
+    vmovups     [r10 + 256], zmm0
+    vmovups     zmm0, [r10 + 320]
+    vfmadd231ps zmm0, zmm31, zmm21
+    vmovups     [r10 + 320], zmm0
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}row_col_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}q_scale:
+{{L}}q_shl:
+{{L}}q_shr:
+    jmp         {{L}}unsupported
+
+{{L}}store:
+    mov         r8, [rdi + 8]
+    mov         rsi, [rdi + 16]
+    mov         rdx, [rdi + 24]
+    mov         rcx, [rdi + 32]
+    cmp         rcx, 4
+    jne         {{L}}unsupported
+    cmp         rdx, 4
+    je          {{L}}store_row_contig
+    cmp         rsi, 4
+    je          {{L}}store_col_contig
+
+    mov         r10, r13
+    mov         r11d, 16
+{{L}}store_row:
+    mov         r12, r8
+    mov         rbx, r10
+    mov         ecx, {{ nr }}
+{{L}}store_col:
+    mov         eax, [rbx]
+    mov         [r12], eax
+    add         rbx, 4
+    add         r12, rdx
+    dec         ecx
+    jnz         {{L}}store_col
+    add         r8, rsi
+    add         r10, {{ acc_row }}
+    dec         r11d
+    jnz         {{L}}store_row
+    jmp         {{L}}non_linear_loop
+
+{{L}}store_row_contig:
+    mov         r10, r13
+    mov         edx, 16
+{{L}}store_row_contig_loop:
+    vmovups     zmm0, [r10]
+    vmovups     [r8], zmm0
+    vmovups     zmm0, [r10 + 64]
+    vmovups     [r8 + 64], zmm0
+    vmovups     zmm0, [r10 + 128]
+    vmovups     [r8 + 128], zmm0
+    vmovups     zmm0, [r10 + 192]
+    vmovups     [r8 + 192], zmm0
+    vmovups     zmm0, [r10 + 256]
+    vmovups     [r8 + 256], zmm0
+    vmovups     zmm0, [r10 + 320]
+    vmovups     [r8 + 320], zmm0
+    add         r8, rsi
+    add         r10, {{ acc_row }}
+    dec         edx
+    jnz         {{L}}store_row_contig_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}store_col_contig:
+    vmovdqa32   zmm30, [rip + {{L}}row_offsets_384]
+    mov         r10, r13
+    mov         ecx, {{ nr }}
+{{L}}store_col_contig_loop:
+    mov         eax, 0xFFFF
+    kmovw       k1, eax
+    vpgatherdd  zmm0{k1}, [r10 + zmm30]
+    vmovups     [r8], zmm0
+    add         r8, rdx
+    add         r10, 4
+    dec         ecx
+    jnz         {{L}}store_col_contig_loop
+    jmp         {{L}}non_linear_loop
+
+{{L}}return:
+    tilerelease
+    mov         rsp, r14
+    ldmxcsr     [rsp + 4]
+    add         rsp, 8
+
+    pop         r15
+    pop         r14
+    pop         r13
+    pop         r12
+    pop         rbx
+
+{% if family == "windows" %}
+    pop rsi
+    pop rdi
+
+    vmovaps xmm15, [rsp+16*9]
+    vmovaps xmm14, [rsp+16*8]
+    vmovaps xmm13, [rsp+16*7]
+    vmovaps xmm12, [rsp+16*6]
+    vmovaps xmm11, [rsp+16*5]
+    vmovaps xmm10, [rsp+16*4]
+    vmovaps xmm9, [rsp+16*3]
+    vmovaps xmm8, [rsp+16*2]
+    vmovaps xmm7, [rsp+16*1]
+    vmovaps xmm6, [rsp]
+{% endif %}
+
+    mov         rsp, rbp
+    pop         rbp
+    ret
+
+.p2align 6
+{{L}}lane_indices:
+    .int  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+
+.p2align 6
+{{L}}row_offsets_384:
+{% for m in range(0, 16) %}
+    .int {{ m * acc_row }}
+{% endfor %}
+
+{% if msvc %}
+avx512amx_mmm_f32_16x96_{{suffix}} endp
+_text ends
+end
+{% else %}
+.cfi_endproc
+{% endif %}

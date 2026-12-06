@@ -13,7 +13,9 @@ use crate::optim::{CONST_FOLD_MEM_BUDGET, OptimizerSession};
 ///
 /// [`CONST_FOLD_MEM_BUDGET`] is weighed only against an input that has several
 /// successors, so a large weight is not duplicated once per consumer; a
-/// sole-consumer input, or any input of a `Slice`, is exempt whatever its size.
+/// sole-consumer input, any input of a `Slice`, or an input larger than the
+/// node's outputs (a slice of it, whichever backend's op takes it) is exempt
+/// whatever its size.
 /// Every fold, including each step of the walk, must additionally keep its output
 /// within the allowance.
 ///
@@ -51,6 +53,12 @@ impl super::TypedPass for PropConst {
                 return Ok(Some(patch));
             }
             let inputs = model.node_input_facts(node.id)?;
+            // An exotic fact adds its buffers to `mem_size`, so wrapping a weight for a device, or
+            // unwrapping it, changes its `mem_size` but not its logical size.
+            let logical_size =
+                |fact: &TypedFact| (fact.shape.volume() * fact.datum_type.size_of()).as_i64();
+            let output_size =
+                node.outputs.iter().map(|o| logical_size(&o.fact)).sum::<Option<i64>>();
             if !node.op_is::<Const>()
                 && !node.op_is::<Dummy>()
                 && !node.op_is::<TypedSource>()
@@ -58,6 +66,9 @@ impl super::TypedPass for PropConst {
                     fact.konst.as_ref().is_some_and(|k| self.1 || !k.stays_lazy())
                         && (model.node(outlet.node).outputs[outlet.slot].successors.len() == 1
                             || node.op_is::<Slice>()
+                            || output_size
+                                .zip(logical_size(fact))
+                                .is_some_and(|(output, input)| output < input)
                             || (fact.datum_type.is_number()
                                 && fact
                                     .mem_size()
@@ -204,6 +215,30 @@ mod tests {
             decluttered.nodes.iter().any(|n| !n.op_is::<Const>() && !n.op_is::<Dummy>()),
             "a shared constant over the memory budget must not be folded per consumer"
         );
+        Ok(())
+    }
+
+    /// Consumers that each take less than the shared constant over the budget fold
+    /// all the same: like slices, they shrink it rather than copy it, whatever op
+    /// does it.
+    #[test]
+    fn fold_shrinking_consumers_of_shared_const_over_mem_budget() -> TractResult<()> {
+        use crate::ops::nn::{Reduce, Reducer};
+        let mut model = TypedModel::default();
+        let side = side_for(CONST_FOLD_MEM_BUDGET * 2);
+        let shared = const_i64(&mut model, "shared", [side, side])?;
+        let a = model.wire_node("a", Reduce::new(tvec!(0), Reducer::Sum), &[shared])?[0];
+        let b = model.wire_node("b", Reduce::new(tvec!(1), Reducer::Sum), &[shared])?[0];
+        model.select_output_outlets(&[a, b])?;
+
+        let decluttered = model.into_decluttered()?;
+        let live: Vec<&str> = decluttered
+            .nodes
+            .iter()
+            .filter(|n| !n.op_is::<Const>() && !n.op_is::<Dummy>())
+            .map(|n| n.name.as_str())
+            .collect();
+        assert!(live.is_empty(), "expected shrinking consumers to fold, got {live:?}");
         Ok(())
     }
 }

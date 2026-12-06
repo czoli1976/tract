@@ -74,6 +74,39 @@ pub fn suitable_named(suitable: &[Suitable], name: &str) -> Option<usize> {
     suitable.iter().position(|(mmm, _, _)| mmm.name() == name)
 }
 
+/// Kernel pinned to `op_name` by [`crate::knobs::TRACT_MMM_KERNEL`], `op=kernel`
+/// pairs separated by commas. `None` when the knob is unset or this op is not listed.
+pub fn kernel_pinned_for(op_name: &str) -> Option<String> {
+    parse_kernel_pin(&crate::knobs::TRACT_MMM_KERNEL.get()?, op_name)
+}
+
+fn parse_kernel_pin(spec: &str, op_name: &str) -> Option<String> {
+    spec.split(',').find_map(|item| {
+        let (name, kernel) = item.trim().split_once('=')?;
+        let kernel = kernel.trim();
+        (name.trim() == op_name && !kernel.is_empty()).then(|| kernel.to_string())
+    })
+}
+
+/// Where `kernel` sits in `suitable`. When the kernel has an `AmxBf16A` packing,
+/// that entry is the one an op pin runs; the plain f32 packing is only the
+/// fallback the kernel's own tests use.
+pub fn suitable_pinned(suitable: &[Suitable], kernel: &str) -> Option<usize> {
+    let mut plain = None;
+    for (ix, (mmm, packing, _)) in suitable.iter().enumerate() {
+        if mmm.name() != kernel {
+            continue;
+        }
+        if mmm.packings()[*packing].0.to_string().starts_with("AmxBf16A") {
+            return Some(ix);
+        }
+        if plain.is_none() {
+            plain = Some(ix);
+        }
+    }
+    plain
+}
+
 /// Keep only the suitable kernels nothing supersedes: a kernel written for this architecture
 /// beats portable Rust whatever their instruction sets, and among kernels of one kind the
 /// instruction-set level and the declared boost decide. Everything tied at the top is kept —
@@ -458,5 +491,20 @@ mod tests {
             groups.push((left, vec![entry]));
         }
         groups.into_iter().map(|(_, group)| group).collect()
+    }
+
+    #[test]
+    fn kernel_pin_matches_the_named_op_only() {
+        assert_eq!(
+            super::parse_kernel_pin(
+                "Conv.82=avx512amx_mmm_f32_16x96, other=avx512_mmm_f32_16x8",
+                "Conv.82"
+            )
+            .as_deref(),
+            Some("avx512amx_mmm_f32_16x96")
+        );
+        assert_eq!(super::parse_kernel_pin("Conv.82=avx512amx_mmm_f32_16x96", "Conv.3"), None);
+        assert_eq!(super::parse_kernel_pin("Conv.82=", "Conv.82"), None);
+        assert_eq!(super::parse_kernel_pin("", "Conv.82"), None);
     }
 }

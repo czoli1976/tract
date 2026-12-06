@@ -123,6 +123,18 @@ fn assembler_supports_avx512vnni() -> bool {
         .is_ok()
 }
 
+// Probe whether the target assembler can encode `vdpbf16ps` (AVX512_BF16, binutils >= 2.31).
+// When it cannot, the `tract_avx512bf16` cfg stays unset and the feature is never reported.
+fn assembler_supports_avx512bf16() -> bool {
+    cc::Build::new()
+        .file("x86_64/avx512bf16/dummy_bf16.S")
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile("tract_avx512bf16_probe")
+        .is_ok()
+}
+
 // Probe whether the target assembler can actually assemble Intel AMX int8
 // instructions (`ldtilecfg`, `tilezero`, `tdpbusd`, `tilerelease`). Older
 // binutils (e.g. Debian stretch's gas 2.28) predate AMX and reject these
@@ -303,6 +315,8 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(tract_arm64_dotprod)");
     // Set below only when the x86_64 assembler probe for vpdpbusd ymm passes.
     println!("cargo:rustc-check-cfg=cfg(tract_avx512vnni)");
+    // Set below only when the x86_64 assembler probe for vdpbf16ps passes.
+    println!("cargo:rustc-check-cfg=cfg(tract_avx512bf16)");
     // Set below only when the x86_64 assembler accepts AMX int8 mnemonics
     // (avoids breaking the build on toolchains predating AMX).
     println!("cargo:rustc-check-cfg=cfg(tract_amx_int8)");
@@ -324,7 +338,15 @@ fn main() {
             files.retain(|f| {
                 !f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("avx512vnni"))
             });
-            files.extend(preprocess_files("x86_64/avx512", &[], &suffix, false));
+            // The VDPBF16PS kernels need an assembler that knows AVX512_BF16: compiled below,
+            // behind its probe.
+            files.extend(
+                preprocess_files("x86_64/avx512", &[], &suffix, false).into_iter().filter(|f| {
+                    !f.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains("avx512bf16"))
+                }),
+            );
 
             // Pull the AMX kernel templates out of the generic fma bulk-compile
             // so they can be gated behind assembler probes below. All AMX
@@ -436,6 +458,18 @@ fn main() {
                 preprocess_file(tmpl16, &out16, &[], &suffix, false);
                 cc::Build::new().file(&out).file(&out16).flag("-mfma").compile("x86_64_avx512vnni");
                 println!("cargo:rustc-cfg=tract_avx512vnni");
+            }
+
+            if !use_masm() && assembler_supports_avx512bf16() {
+                let mut build = cc::Build::new();
+                for size in ["32x6", "128x1"] {
+                    let tmpl = format!("x86_64/avx512/avx512bf16_mmm_f32_{size}.S.j2");
+                    let out = out_dir.join(format!("avx512bf16_mmm_f32_{size}_{suffix}.S"));
+                    preprocess_file(&tmpl, &out, &[], &suffix, false);
+                    build.file(&out);
+                }
+                build.compile("x86_64_avx512bf16");
+                println!("cargo:rustc-cfg=tract_avx512bf16");
             }
 
             // AMX int8 kernel: compile only when the assembler accepts the

@@ -1,6 +1,8 @@
 use tract_data::itertools::izip;
 use tract_linalg::block_quant::{BlockQuantFact, PackedBlockQuantFormat};
+use tract_linalg::mmm::kernel_pinned_for;
 use tract_linalg::mmm::retain_best;
+use tract_linalg::mmm::suitable_pinned;
 use tract_num_traits::Zero;
 
 use crate::internal::*;
@@ -188,7 +190,7 @@ impl Conv {
         let b_fact = model.outlet_fact(x)?.clone();
 
         let (_geo, m, k, n) = self.compute_geo(&b_fact)?;
-        let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n)?;
+        let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n, name)?;
         let output_shape = self.pool_spec.output_shape(&b_fact.shape)?;
 
         let k0_fact = model.outlet_fact(k0)?;
@@ -343,7 +345,7 @@ impl Conv {
         let c_dt = crate::ops::matmul::output_type(x_fact.datum_type);
 
         let (_, m, k, n) = self.compute_geo(&x_fact)?;
-        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n)?;
+        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n, name)?;
         let geo_output_shape = self.pool_spec.output_shape(&x_fact.shape)?;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo_output_shape)?;
 
@@ -454,7 +456,7 @@ impl Conv {
         let mut x_fact = model.outlet_fact(x)?.clone();
         let w_fact = model.outlet_fact(kernel)?.clone();
         let (geo, m, k, n) = self.compute_geo(&x_fact)?;
-        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n)?;
+        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n, name)?;
         debug!("{name} as lazy_im2col: m={m} k={k} n={n} {mmm:?}");
         let input_shape = x_fact.shape.as_concrete().unwrap().to_vec();
         let mut geo = geo.to_concrete(&input_shape)?.into_owned();
@@ -588,6 +590,7 @@ impl Conv {
         m: usize,
         k: usize,
         n: &TDim,
+        name: &str,
     ) -> TractResult<(Box<dyn MatMatMul>, usize)> {
         let x_dt = input_fact.datum_type;
 
@@ -606,6 +609,13 @@ impl Conv {
             k: Some(k),
             n: n.as_usize(),
         };
+        if let Some(kernel) = kernel_pinned_for(name) {
+            let mut suitable = tract_linalg::MmmDispatch::native().suitable(&query);
+            if let Some(ix) = suitable_pinned(&suitable, &kernel) {
+                let (mmm, packing, _) = suitable.swap_remove(ix);
+                return Ok((mmm, packing));
+            }
+        }
         if weight_fact.is_exotic() {
             let mut suitable = tract_linalg::MmmDispatch::native().suitable(&query);
             retain_best(&mut suitable);
@@ -1381,7 +1391,8 @@ impl TypedOp for Conv {
     ) -> TractResult<Option<TypedModelPatch>> {
         let input_fact = model.outlet_fact(node.inputs[0])?;
         if input_fact.datum_type == DatumType::BF16 {
-            return crate::ops::cast::wire_bf16_through_f32(model, node, self.clone()).map(Some);
+            return crate::ops::cast::wire_bf16_through_f32(model, node, self.clone(), &[])
+                .map(Some);
         }
         unsafe {
             if self.q_params.is_some() {

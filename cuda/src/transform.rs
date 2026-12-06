@@ -12,7 +12,9 @@ use tract_core::internal::*;
 use tract_core::model::translator::Translate;
 use tract_core::ops::cnn::conv::rewrite_kernel_conv_in_oihw;
 use tract_core::ops::cnn::conv::rewrite_kernel_deconv_in_oihw;
-use tract_core::ops::cnn::{Conv, Deconv, rewrite_conv_with_n_axis};
+use tract_core::ops::cnn::{
+    Conv, Deconv, rewrite_conv_drop_unit_spatial_axis, rewrite_conv_with_n_axis,
+};
 use tract_core::ops::einsum::prefix_matmul::{PrefixMatMul, rewrite_einsum_to_prefix_matmul};
 use tract_core::ops::konst::Const;
 
@@ -137,6 +139,10 @@ impl CudaTransform {
             .with_rule_for("rewrite_kernel_deconv_in_oihw", rewrite_kernel_deconv_in_oihw)
             .with_rule_for("rewrite_conv_with_n_axis", rewrite_conv_with_n_axis)
             .with_rule_for(
+                "rewrite_conv_drop_unit_spatial_axis",
+                rewrite_conv_drop_unit_spatial_axis,
+            )
+            .with_rule_for(
                 "drop_unit_axes_of_scaled_masked_softmax",
                 drop_unit_axes_of_scaled_masked_softmax,
             )
@@ -174,6 +180,8 @@ impl CudaTransform {
 
         Rewriter::default()
             .with_rule_for("fuse_gemm_bias", rewrite_rules::fuse_gemm_bias)
+            .with_rule_for("fuse_silu_mul", rewrite_rules::fuse_silu_mul)
+            .with_rule_for("fold_apply_rope_casts", rewrite_rules::fold_apply_rope_casts)
             .rewrite(&(), model)?;
         // After elementwise fusion: only residual adds that stayed standalone
         // dispatches are worth absorbing into their norm consumer.
@@ -268,7 +276,7 @@ fn can_convert_to_cuda_gemm(facts: &[TypedFact]) -> bool {
         && facts[1].is_plain()
         && matches!(
             (facts[0].datum_type, facts[1].datum_type),
-            (F32, F32) | (F16, F16) | (F16, F32) | (BF16, BF16)
+            (F32, F32) | (F16, F16) | (F16, F32) | (F32, BF16) | (BF16, BF16)
         );
 
     regular_types_support
@@ -318,6 +326,10 @@ fn convert_matmul_to_cuda(
             target.wire_node(node.name.clone() + ".in_cast", in_cast_op, &[*act_outlet])?[0];
     } else if act_fact.datum_type == DatumType::F16 && weight_fact.datum_type == DatumType::F32 {
         let in_cast_op = cuda_cast_new(DatumType::F16).unwrap();
+        *weights_outlet =
+            target.wire_node(node.name.clone() + ".in_cast", in_cast_op, &[*weights_outlet])?[0];
+    } else if act_fact.datum_type == DatumType::F32 && weight_fact.datum_type == DatumType::BF16 {
+        let in_cast_op = cuda_cast_new(DatumType::F32).unwrap();
         *weights_outlet =
             target.wire_node(node.name.clone() + ".in_cast", in_cast_op, &[*weights_outlet])?[0];
     } else if act_fact.datum_type == DatumType::BF16
@@ -936,6 +948,46 @@ mod tests {
         let found = cuda.into_runnable()?.run(inputs)?;
         found[0].close_enough(&expected[0], Approximation::Approximate)?;
         Ok(())
+    }
+
+    fn ramp(shape: &[usize]) -> TractResult<Tensor> {
+        let len = shape.iter().product::<usize>();
+        let values = (0..len).map(|i| ((i * 7 % 13) as f32 - 6.0) / 8.0).collect::<Vec<_>>();
+        Tensor::from_shape(shape, &values)?.cast_to_dt(DatumType::BF16).map(|t| t.into_owned())
+    }
+
+    #[test]
+    fn bf16_conv_over_a_unit_spatial_axis_runs_in_two_dimensions() -> TractResult<()> {
+        use tract_core::ops::cnn::{KernelFormat, PaddingSpec, PoolSpec};
+        use tract_core::ops::nn::DataFormat;
+        let mut model = TypedModel::default();
+        let x = model.add_source("x", TypedFact::dt_shape(DatumType::BF16, [1, 8, 1, 6, 6]))?;
+        let kernel = model.add_const("kernel", ramp(&[4, 8, 1, 3, 3])?)?;
+        let bias = model.add_const("bias", ramp(&[4])?)?;
+        let conv = Conv {
+            pool_spec: PoolSpec {
+                data_format: DataFormat::NCHW,
+                kernel_shape: tvec![1, 3, 3],
+                padding: PaddingSpec::Explicit(tvec![0, 1, 1], tvec![0, 1, 1]),
+                dilations: None,
+                strides: None,
+                input_channels: 8,
+                output_channels: 4,
+            },
+            kernel_fmt: KernelFormat::OIHW,
+            group: 1,
+            q_params: None,
+        };
+        let y = model.wire_node("conv", conv, &[x, kernel, bias])?;
+        model.select_output_outlets(&y)?;
+        let input = tvec!(ramp(&[1, 8, 1, 6, 6])?.into_tvalue());
+        let expected = model.clone().into_runnable()?.run(input.clone())?;
+        let cuda = CudaTransform.transform_into(model)?;
+        let conv =
+            cuda.nodes().iter().find(|n| n.op.name() == "CudaConv").context("no CudaConv")?;
+        assert_eq!(conv.outputs[0].fact.rank(), 4, "the unit spatial axis should be dropped");
+        let found = cuda.into_runnable()?.run(input)?;
+        found[0].close_enough(&expected[0], Approximation::Approximate)
     }
 
     /// `x + 1`, then the `host*` nodes `wire_host` adds forced onto the CPU,
