@@ -529,7 +529,16 @@ impl TypedOp for EinSumMatMul {
             a.konst.is_none() && b.konst.is_some()
         } else {
             match (self.m.as_i64(), self.n.as_i64()) {
-                (Some(m), Some(n)) => m < n,
+                (Some(m), Some(n)) => {
+                    m < n
+                        && !short_m_stays(
+                            m,
+                            self.k.as_i64().unwrap_or(i64::MAX),
+                            n,
+                            self.op.operating_dt.size_of(),
+                            crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get(),
+                        )
+                }
                 (None, Some(n)) => n >= 8,
                 (Some(_), _) => false,
                 _ => (self.n.clone() - &self.m).prove_positive_or_zero(),
@@ -557,6 +566,29 @@ impl TypedOp for EinSumMatMul {
     }
 
     as_op!();
+}
+
+/// A concrete `m < n` still swaps unless M already fits a row tile (`m <= 64`), N is at
+/// least eight times longer, and the eager B pack (`k * n * item`) fits in
+/// `lazy_pack_min_bytes`.
+///
+/// B is always packed up front. A runtime operand at or above `lazy_pack_min_bytes` is
+/// packed a panel at a time, because the kernel walks A on the outside and would repack a
+/// lazy B once per A panel. Putting a long N on B is the better tile only while that eager
+/// pack fits in one core's L2 share. A larger B swaps, so the long side stays the lazy A.
+/// `usize::MAX` means this machine never packs lazily, and the swap stays as it was.
+pub(crate) fn short_m_stays(
+    m: i64,
+    k: i64,
+    n: i64,
+    item_bytes: usize,
+    lazy_pack_min_bytes: usize,
+) -> bool {
+    if lazy_pack_min_bytes == usize::MAX || m <= 0 || n <= 0 || k <= 0 {
+        return false;
+    }
+    let eager_b = (k as u128).saturating_mul(n as u128).saturating_mul(item_bytes.max(1) as u128);
+    m <= 64 && n >= m.saturating_mul(8) && eager_b <= lazy_pack_min_bytes as u128
 }
 
 /// What [`detect_rule`] makes of an `EinSum` with these input and output shapes: a matmul with its `m`, `k` and `n`
