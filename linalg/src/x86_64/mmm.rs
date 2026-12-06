@@ -592,6 +592,13 @@ fn avx512_mmv_f32(suitable: &[Suitable], query: &Query) -> Option<&'static str> 
 }
 
 fn avx512_mmm_f32(suitable: &[Suitable], query: &Query) -> Option<&'static str> {
+    // The linear fit is a steady-state K loop. At K of 32 or less that loop never
+    // fills, and the fit keeps a narrow tile (80×2, or a 256-bit kernel) whose
+    // per-tile term looks cheap. The scale table only scores how the tile covers
+    // M and N, which is what a short K has time to feel.
+    if query.k.is_some_and(|k| k <= 32) {
+        return Some(pick_mmm(X86_F32_CHOICES, query.m, query.n));
+    }
     match super::vendor() {
         super::Vendor::Intel => super::intel_avx512_linear::linear_model()
             .preferred(suitable, query.m, query.k, query.n),
@@ -635,6 +642,31 @@ mod tests {
     use super::*;
     use crate::frame::mmm::{AsInputValue, FusedSpec};
     use tract_data::internal::*;
+
+    /// K of 27 is the MobileNet stem. The steady-state fit keeps a 256-bit tile there;
+    /// the scale table takes an AVX-512 tile that covers M.
+    #[test]
+    fn short_k_prefers_an_avx512_tile() {
+        if !is_x86_feature_detected!("avx512f") {
+            return;
+        }
+        let query = Query {
+            weight: DatumType::F32.into(),
+            activation: DatumType::F32,
+            accumulators: tvec!(DatumType::F32),
+            store: Some(DatumType::F32),
+            allow_extractor: true,
+            m: Some(32),
+            k: Some(27),
+            n: Some(12544),
+        };
+        let (mmm, _, _) = crate::MmmDispatch::native().pick(&query).unwrap();
+        assert!(
+            mmm.name().starts_with("avx512_mmm_f32_") && mmm.nr() >= 8,
+            "short-K 32×27×12544 selected {}",
+            mmm.name()
+        );
+    }
 
     /// f16 weights holding signed zeros, subnormals, the largest finite f16 and negatives, with
     /// m off the tile.
