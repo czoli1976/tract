@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "multithread-mm")]
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+#[cfg(feature = "multithread-mm")]
+use crate::spin_pool::SpinPool;
+
 use tract_data::internal::num_integer::Integer;
 use tract_data::internal::vector_size;
 use tract_data::internal::{Tensor, TensorView, TensorViewMut, TractResult, ensure};
@@ -28,6 +31,10 @@ pub enum Executor {
     /// route is rayon's global pool, accessed via `into_par_iter` directly.
     #[cfg(feature = "multithread-mm")]
     RayonGlobal,
+    /// A persistent pool whose workers spin between ops and whose caller
+    /// runs tasks too. See [`crate::spin_pool`].
+    #[cfg(feature = "multithread-mm")]
+    SpinPool(Arc<SpinPool>),
 }
 
 impl Executor {
@@ -36,7 +43,8 @@ impl Executor {
         Executor::multithread_with_name(n, "tract-default")
     }
 
-    /// A private `n`-thread rayon pool.
+    /// A private `n`-thread pool: a [`SpinPool`] when the
+    /// [`crate::spin_pool::TRACT_SPIN_POOL`] knob is set, a rayon pool otherwise.
     ///
     /// On wasm targets that cannot spawn threads (`wasm32-wasip1`,
     /// `wasm32-unknown-unknown`) this quietly returns [`Executor::RayonGlobal`]
@@ -44,6 +52,11 @@ impl Executor {
     /// rayon's current-thread fallback, so callers need no wasm special case.
     #[cfg(feature = "multithread-mm")]
     pub fn multithread_with_name(n: usize, name: &str) -> Executor {
+        if crate::spin_pool::TRACT_SPIN_POOL.get()
+            && let Ok(pool) = SpinPool::new(n, name)
+        {
+            return Executor::SpinPool(Arc::new(pool));
+        }
         let name = name.to_string();
         match ThreadPoolBuilder::new()
             .thread_name(move |n| format!("{name}-{n}"))
@@ -78,6 +91,8 @@ pub fn current_executor_threads() -> usize {
         Executor::MultiThread(pool) => pool.current_num_threads().max(1),
         #[cfg(feature = "multithread-mm")]
         Executor::RayonGlobal => rayon::current_num_threads().max(1),
+        #[cfg(feature = "multithread-mm")]
+        Executor::SpinPool(pool) => pool.threads(),
     }
 }
 
@@ -341,6 +356,7 @@ pub fn par_bin(
             let nth = match &executor {
                 Executor::MultiThread(pool) => pool.current_num_threads(),
                 Executor::RayonGlobal => rayon::current_num_threads(),
+                Executor::SpinPool(pool) => pool.threads(),
                 Executor::SingleThread => 1,
             };
             if nth > 1 {
@@ -394,6 +410,7 @@ fn chain_workers(len: usize) -> usize {
         match current_tract_executor() {
             Executor::MultiThread(pool) => pool.current_num_threads(),
             Executor::RayonGlobal => rayon::current_num_threads(),
+            Executor::SpinPool(pool) => pool.threads(),
             Executor::SingleThread => 1,
         }
     }
@@ -547,6 +564,7 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
             let nth = match &executor {
                 Executor::MultiThread(pool) => pool.current_num_threads(),
                 Executor::RayonGlobal => rayon::current_num_threads(),
+                Executor::SpinPool(pool) => pool.threads(),
                 Executor::SingleThread => 1,
             };
             if nth > 1 {
