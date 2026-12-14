@@ -103,9 +103,12 @@ Windows ABI:
     mov     rsi,    [rdi + 16]          // row stride
     mov     rbx,    [rdi + 24]          // col stride
 
-    // Each accumulator is 16 rows of one column. When columns are contiguous
-    // (col stride 4), unpack groups of four columns into 16-byte row fragments
-    // and store those. A strided N keeps the scalar extract below.
+    // Each accumulator is 16 rows of one column. A row stride of 4 means those
+    // rows are already contiguous, which is an NCHW 1x1 whose M is H·W: one
+    // store per column. A column stride of 4 packs the columns instead, so
+    // they are unpacked into row fragments below. Anything else is scalar.
+    cmp     rsi,    4
+    je      {{L}}store_m_contig
     cmp     rbx,    4
     jne     {{L}}store_strided
 
@@ -129,6 +132,14 @@ Windows ABI:
     {% endfor %}
     add     r9,     rsi
     {% endfor %}
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_m_contig:
+    mov     r9,     r8
+    {% for i in range(12) %}
+    vmovups         [r9], zmm{{ i }}
+    add             r9, rbx
     {% endfor %}
     jmp     {{L}}non_linear_loop
 
