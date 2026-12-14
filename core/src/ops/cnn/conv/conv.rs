@@ -1383,6 +1383,10 @@ impl TypedOp for Conv {
         if input_fact.datum_type == DatumType::BF16 {
             return crate::ops::cast::wire_bf16_through_f32(model, node, self.clone()).map(Some);
         }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(patch) = super::winograd::try_wire(self, model, node, input_fact)? {
+            return Ok(Some(patch));
+        }
         unsafe {
             if self.q_params.is_some() {
                 let mut patch = TypedModelPatch::new("quantized-codegen");
