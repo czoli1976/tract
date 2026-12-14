@@ -1,5 +1,5 @@
-//! Direct f32 convolution on AVX2 and FMA, reading a zero-padded copy of the input split in
-//! stride phases.
+//! Direct f32 convolution on AVX2 and FMA, or AVX-512, reading a zero-padded copy of the input
+//! split in stride phases.
 //!
 //! Every output accumulates its products in one FMA chain from zero, over input channels then
 //! kernel rows then kernel columns, and the bias is added last: the order and rounding of the
@@ -24,11 +24,13 @@ pub struct DirectConv {
     pub pad_left: usize,
     pub oh: usize,
     pub ow: usize,
+    /// Compute 16-lane tiles with AVX-512F instead of 8-lane ones with AVX2. Same bits.
+    pub avx512: bool,
 }
 
 impl DirectConv {
     fn vector_width(&self) -> usize {
-        self.ow.next_multiple_of(8)
+        self.ow.next_multiple_of(if self.avx512 { 16 } else { 8 })
     }
 
     fn phase_rows(&self) -> usize {
@@ -77,13 +79,18 @@ impl DirectConv {
         scratch: &mut Vec<f32>,
     ) {
         assert!(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"));
+        assert!(!self.avx512 || is_x86_feature_detected!("avx512f"));
         assert!(self.kh >= 1 && self.kw >= 1 && (1..=2).contains(&self.stride));
         assert_eq!(x.len(), self.ci * self.ih * self.iw);
         assert_eq!(y.len(), self.co * self.oh * self.ow);
         assert_eq!(weights.len(), self.co.div_ceil(CO_BLOCK) * self.ci * self.kh * self.kw * 6);
         assert!(bias.is_none_or(|b| b.len() == self.co));
         self.fill_phases(x, scratch);
-        unsafe { self.compute(scratch, weights, bias, y) }
+        if self.avx512 {
+            unsafe { self.compute_avx512(scratch, weights, bias, y) }
+        } else {
+            unsafe { self.compute(scratch, weights, bias, y) }
+        }
     }
 
     fn fill_phases(&self, x: &[f32], scratch: &mut Vec<f32>) {
@@ -131,8 +138,7 @@ impl DirectConv {
         }
     }
 
-    #[target_feature(enable = "avx2,fma")]
-    unsafe fn compute(&self, padded: &[f32], weights: &[f32], bias: Option<&[f32]>, y: &mut [f32]) {
+    fn tap_offsets(&self) -> Vec<usize> {
         let s = self.stride;
         let cols = self.phase_cols();
         let taps: Vec<usize> = (0..self.kh)
@@ -145,9 +151,80 @@ impl DirectConv {
             .collect();
         // One flat loop over channels and taps: a per-channel loop of a few taps mispredicts its
         // exit on every channel.
-        let offsets: Vec<usize> = (0..self.ci)
-            .flat_map(|c| taps.iter().map(move |t| c * self.channel_len() + t))
-            .collect();
+        (0..self.ci).flat_map(|c| taps.iter().map(move |t| c * self.channel_len() + t)).collect()
+    }
+
+    #[target_feature(enable = "avx512f")]
+    unsafe fn compute_avx512(
+        &self,
+        padded: &[f32],
+        weights: &[f32],
+        bias: Option<&[f32]>,
+        y: &mut [f32],
+    ) {
+        let cols = self.phase_cols();
+        let offsets = self.tap_offsets();
+        let block_len = offsets.len() * CO_BLOCK;
+        let width = self.vector_width();
+        for oy in 0..self.oh {
+            for (block, w) in weights.chunks_exact(block_len).enumerate() {
+                let mut ox = 0;
+                while ox + 64 <= width {
+                    let acc = unsafe { tile_avx512::<4>(padded, w, &offsets, oy * cols + ox) };
+                    self.store_avx512(&acc, block, bias, y, oy, ox);
+                    ox += 64;
+                }
+                if ox + 32 <= width {
+                    let acc = unsafe { tile_avx512::<2>(padded, w, &offsets, oy * cols + ox) };
+                    self.store_avx512(&acc, block, bias, y, oy, ox);
+                    ox += 32;
+                }
+                if ox < width {
+                    let acc = unsafe { tile_avx512::<1>(padded, w, &offsets, oy * cols + ox) };
+                    self.store_avx512(&acc, block, bias, y, oy, ox);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    fn store_avx512<const V: usize>(
+        &self,
+        acc: &[[__m512; V]; CO_BLOCK],
+        block: usize,
+        bias: Option<&[f32]>,
+        y: &mut [f32],
+        oy: usize,
+        ox: usize,
+    ) {
+        let lanes = (16 * V).min(self.ow - ox);
+        for (j, acc) in acc.iter().enumerate() {
+            let o = block * CO_BLOCK + j;
+            if o >= self.co {
+                break;
+            }
+            let row = (o * self.oh + oy) * self.ow + ox;
+            let dst = &mut y[row..][..lanes];
+            for (i, v) in acc.iter().enumerate() {
+                let v = match bias {
+                    Some(b) => _mm512_add_ps(*v, _mm512_set1_ps(b[o])),
+                    None => *v,
+                };
+                let n = lanes.saturating_sub(16 * i).min(16);
+                if n == 0 {
+                    break;
+                }
+                let mask = if n == 16 { !0 } else { (1u16 << n) - 1 };
+                unsafe { _mm512_mask_storeu_ps(dst.as_mut_ptr().add(16 * i), mask, v) };
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn compute(&self, padded: &[f32], weights: &[f32], bias: Option<&[f32]>, y: &mut [f32]) {
+        let cols = self.phase_cols();
+        let offsets = self.tap_offsets();
         let block_len = offsets.len() * CO_BLOCK;
         let width = self.vector_width();
         for oy in 0..self.oh {
@@ -261,6 +338,34 @@ impl DirectConv {
     }
 }
 
+/// 16·V output points of `CO_BLOCK` output channels, one FMA chain per lane from zero.
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn tile_avx512<const V: usize>(
+    padded: &[f32],
+    weights: &[f32],
+    offsets: &[usize],
+    at: usize,
+) -> [[__m512; V]; CO_BLOCK] {
+    let mut acc = [[_mm512_setzero_ps(); V]; CO_BLOCK];
+    let base = unsafe { padded.as_ptr().add(at) };
+    let mut w = weights.as_ptr();
+    for &offset in offsets {
+        unsafe {
+            let p = base.add(offset);
+            let x: [__m512; V] = std::array::from_fn(|i| _mm512_loadu_ps(p.add(16 * i)));
+            for (j, acc) in acc.iter_mut().enumerate() {
+                let k = _mm512_set1_ps(*w.add(j));
+                for (a, x) in acc.iter_mut().zip(&x) {
+                    *a = _mm512_fmadd_ps(*x, k, *a);
+                }
+            }
+            w = w.add(CO_BLOCK);
+        }
+    }
+    acc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,12 +428,28 @@ mod tests {
             (3, 4, 13, 14, 5, 5, 2, 2, 2, 2, 2),
             (2, 3, 9, 9, 3, 3, 2, 0, 1, 1, 0),
             (2, 7, 12, 31, 4, 4, 2, 1, 1, 1, 1),
+            (3, 7, 5, 150, 3, 3, 1, 1, 1, 1, 1),
+            (2, 13, 6, 70, 2, 2, 1, 0, 0, 0, 0),
+            (2, 5, 6, 80, 3, 3, 2, 1, 1, 1, 1),
         ];
         for (ci, co, ih, iw, kh, kw, stride, pt, pl, pb, pr) in cases {
             let oh = (ih + pt + pb - kh) / stride + 1;
             let ow = (iw + pl + pr - kw) / stride + 1;
-            let g =
-                DirectConv { ci, co, ih, iw, kh, kw, stride, pad_top: pt, pad_left: pl, oh, ow };
+            let avx512 = false;
+            let g = DirectConv {
+                ci,
+                co,
+                ih,
+                iw,
+                kh,
+                kw,
+                stride,
+                pad_top: pt,
+                pad_left: pl,
+                oh,
+                ow,
+                avx512,
+            };
             let x: Vec<f32> =
                 (0..ci * ih * iw).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();
             let mut x2 = x.clone();
@@ -343,13 +464,16 @@ mod tests {
             for (x, w) in [(&x, &w), (&x2, &w), (&x, &w2)] {
                 for b in [None, Some(bias.as_slice())] {
                     let expected = reference(&g, x, w, b, pb, pr);
-                    let mut y = vec![0f32; co * oh * ow];
-                    g.run(x, &g.pack(w), b, &mut y, &mut vec![]);
-                    for (ix, (a, e)) in y.iter().zip(&expected).enumerate() {
-                        assert!(
-                            a.to_bits() == e.to_bits() || (a.is_nan() && e.is_nan()),
-                            "{g:?} at {ix}: {a} vs {e}"
-                        );
+                    for avx512 in [false, is_x86_feature_detected!("avx512f")] {
+                        let g = DirectConv { avx512, ..g.clone() };
+                        let mut y = vec![0f32; co * oh * ow];
+                        g.run(x, &g.pack(w), b, &mut y, &mut vec![]);
+                        for (ix, (a, e)) in y.iter().zip(&expected).enumerate() {
+                            assert!(
+                                a.to_bits() == e.to_bits() || (a.is_nan() && e.is_nan()),
+                                "{g:?} at {ix}: {a} vs {e}"
+                            );
+                        }
                     }
                 }
             }
