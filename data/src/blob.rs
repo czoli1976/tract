@@ -2,9 +2,65 @@ use num_traits::Zero;
 
 use crate::{TractError, TractResult};
 use std::alloc::*;
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::hash::Hash;
 use std::ptr::null_mut;
+use std::sync::Mutex;
+
+crate::declare_knob!(
+    global TRACT_BLOB_CACHE_BYTES,
+    usize,
+    256 << 20,
+    "Bytes of freed large tensor buffers kept for reuse by a later allocation of the same layout, sparing the page faults of fresh memory on every run; 0 frees them at once."
+);
+
+/// The smallest buffer kept by the freed-buffer cache: below it the allocator recycles memory
+/// without returning it to the system.
+const MIN_CACHED_BLOB_BYTES: usize = 256 << 10;
+
+struct FreeBlocks {
+    blocks: VecDeque<(Layout, usize)>,
+    bytes: usize,
+}
+
+static FREE_BLOCKS: Mutex<FreeBlocks> =
+    Mutex::new(FreeBlocks { blocks: VecDeque::new(), bytes: 0 });
+
+fn take_cached(layout: Layout) -> Option<*mut u8> {
+    if layout.size() < MIN_CACHED_BLOB_BYTES {
+        return None;
+    }
+    let mut free = FREE_BLOCKS.lock().ok()?;
+    let ix = free.blocks.iter().rposition(|(l, _)| *l == layout)?;
+    let (_, addr) = free.blocks.remove(ix)?;
+    free.bytes -= layout.size();
+    Some(addr as *mut u8)
+}
+
+/// Keeps `data` for reuse, or frees it, along with the oldest kept buffers past the cache size.
+unsafe fn release(data: *mut u8, layout: Layout) {
+    let cap = if layout.size() < MIN_CACHED_BLOB_BYTES { 0 } else { TRACT_BLOB_CACHE_BYTES.get() };
+    if layout.size() > cap {
+        unsafe { dealloc(data, layout) };
+        return;
+    }
+    let mut evicted = vec![];
+    if let Ok(mut free) = FREE_BLOCKS.lock() {
+        free.blocks.push_back((layout, data as usize));
+        free.bytes += layout.size();
+        while free.bytes > cap {
+            let Some(oldest) = free.blocks.pop_front() else { break };
+            free.bytes -= oldest.0.size();
+            evicted.push(oldest);
+        }
+    } else {
+        evicted.push((layout, data as usize));
+    }
+    for (layout, addr) in evicted {
+        unsafe { dealloc(addr as *mut u8, layout) };
+    }
+}
 
 #[derive(Eq)]
 pub struct Blob {
@@ -30,7 +86,7 @@ impl Drop for Blob {
     #[inline]
     fn drop(&mut self) {
         if !self.data.is_null() {
-            unsafe { dealloc(self.data, self.layout) }
+            unsafe { release(self.data, self.layout) }
         }
     }
 }
@@ -72,7 +128,7 @@ impl Blob {
     pub unsafe fn for_layout(layout: Layout) -> Blob {
         let mut data = null_mut();
         if layout.size() > 0 {
-            data = unsafe { alloc(layout) };
+            data = take_cached(layout).unwrap_or_else(|| unsafe { alloc(layout) });
             assert!(!data.is_null(), "failed to allocate {layout:?}");
         }
         Blob { layout, data }
