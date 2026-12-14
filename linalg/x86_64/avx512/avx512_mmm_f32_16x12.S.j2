@@ -103,6 +103,36 @@ Windows ABI:
     mov     rsi,    [rdi + 16]          // row stride
     mov     rbx,    [rdi + 24]          // col stride
 
+    // Each accumulator is 16 rows of one column. When columns are contiguous
+    // (col stride 4), unpack groups of four columns into 16-byte row fragments
+    // and store those. A strided N keeps the scalar extract below.
+    cmp     rbx,    4
+    jne     {{L}}store_strided
+
+    {% for g in range(3) %}
+    vpunpckldq      zmm12, zmm{{ g * 4 }}, zmm{{ g * 4 + 1 }}
+    vpunpckhdq      zmm13, zmm{{ g * 4 }}, zmm{{ g * 4 + 1 }}
+    vpunpckldq      zmm14, zmm{{ g * 4 + 2 }}, zmm{{ g * 4 + 3 }}
+    vpunpckhdq      zmm15, zmm{{ g * 4 + 2 }}, zmm{{ g * 4 + 3 }}
+    vpunpcklqdq     zmm{{ g * 4 }}, zmm12, zmm14
+    vpunpckhqdq     zmm{{ g * 4 + 1 }}, zmm12, zmm14
+    vpunpcklqdq     zmm{{ g * 4 + 2 }}, zmm13, zmm15
+    vpunpckhqdq     zmm{{ g * 4 + 3 }}, zmm13, zmm15
+    {% endfor %}
+
+    mov     r9,     r8
+    {% for lane in range(4) %}
+    {% for s in range(4) %}
+    {% for g in range(3) %}
+    vextracti32x4   xmm12, zmm{{ g * 4 + s }}, {{ lane }}
+    vmovups         [r9 + {{ g * 16 }}], xmm12
+    {% endfor %}
+    add     r9,     rsi
+    {% endfor %}
+    {% endfor %}
+    jmp     {{L}}non_linear_loop
+
+{{L}}store_strided:
     // tops of cols
     lea     r9,     [ r8 + rbx ]
     lea     r10,    [ r8 + 2 * rbx ]
