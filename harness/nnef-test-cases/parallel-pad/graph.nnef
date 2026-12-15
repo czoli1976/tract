@@ -1,0 +1,13 @@
+version 1.0;
+
+# Exercises the block-parallel constant Pad path: inner-axis padding of a
+# channel-first tensor with a zero and a non-zero value, and padding that starts
+# at the outermost axis (a single block). runme.sh asserts the threaded output is
+# bit-identical to the same-platform single-threaded run.
+graph parallel_pad(input) -> (zero, half, outer)
+{
+    input = external<scalar>(shape = [2, 64, 28, 30]);
+    zero = pad(input, padding = [(0, 0), (0, 0), (1, 1), (1, 1)], border = 'constant', value = 0.0);
+    half = pad(input, padding = [(0, 0), (0, 0), (2, 0), (0, 3)], border = 'constant', value = 0.5);
+    outer = pad(input, padding = [(1, 0), (0, 0), (0, 0), (1, 1)], border = 'constant', value = 0.0);
+}

@@ -86,45 +86,72 @@ impl Pad {
         Ok(output.into_tvalue())
     }
 
-    /// Constant padding of a plain, unquantized copy tensor: fill the output
-    /// with the value, then copy the input in as runs spanning the axes from
-    /// the innermost padded one on, which are contiguous on both sides.
+    /// Constant padding of a plain, unquantized copy tensor. The axes before the
+    /// first padded one split input and output into matching contiguous blocks,
+    /// spread across the executor; each output block is filled with the value,
+    /// then the input block is copied in as runs spanning the axes from the
+    /// innermost padded one on, which are contiguous on both sides.
     fn eval_constant_runs(&self, input: &Tensor, value: &Tensor) -> TractResult<Tensor> {
         let dt = input.datum_type();
         let shape = input.shape();
         let output_shape: TVec<usize> =
             shape.iter().zip(&self.pads).map(|(&d, &(a, b))| d + a + b).collect();
         let value = value.cast_to_dt(dt)?;
-        let mut output = if value.as_bytes().iter().all(|b| *b == 0) {
-            Tensor::zero_dt(dt, &output_shape)?
-        } else {
-            value.broadcast_scalar_to_shape(&output_shape)?
-        };
         let Some(last) = self.pads.iter().rposition(|&p| p != (0, 0)) else {
             return Ok(input.clone());
         };
+        let first = self.pads.iter().position(|&p| p != (0, 0)).unwrap();
         let size = dt.size_of();
-        let run = shape[last..].iter().product::<usize>() * size;
-        if run == 0 {
+        let mut output = unsafe { Tensor::uninitialized_dt(dt, &output_shape)? };
+        let out_block = output_shape[first..].iter().product::<usize>() * size;
+        if out_block == 0 {
             return Ok(output);
         }
+        let in_block = shape[first..].iter().product::<usize>() * size;
+        let run = shape[last..].iter().product::<usize>() * size;
         let out_strides: TVec<usize> =
             output.strides().iter().map(|&s| s as usize * size).collect();
         let base = self.pads.iter().zip(&out_strides).map(|(p, s)| p.0 * s).sum::<usize>();
+        let value = value.as_bytes();
+        let zero = value.iter().all(|b| *b == 0);
         let src = input.as_bytes();
-        let dst = output.as_bytes_mut();
-        let mut coords: TVec<usize> = tvec!(0; last);
-        for chunk in src.chunks_exact(run) {
-            let at = base + coords.iter().zip(&out_strides).map(|(c, s)| c * s).sum::<usize>();
-            dst[at..][..run].copy_from_slice(chunk);
-            for ax in (0..last).rev() {
-                coords[ax] += 1;
-                if coords[ax] < shape[ax] {
-                    break;
+        let elems = output.len();
+        tract_linalg::multithread::par_chunks_mut(
+            output.as_bytes_mut(),
+            out_block,
+            elems,
+            |first_block, chunk| {
+                for (ix, dst) in chunk.chunks_exact_mut(out_block).enumerate() {
+                    if zero {
+                        dst.fill(0);
+                    } else {
+                        dst.chunks_exact_mut(size).for_each(|e| e.copy_from_slice(value));
+                    }
+                    if run == 0 {
+                        continue;
+                    }
+                    let src = &src[(first_block + ix) * in_block..][..in_block];
+                    let mut coords: TVec<usize> = tvec!(0; last - first);
+                    for chunk in src.chunks_exact(run) {
+                        let at = base
+                            + coords
+                                .iter()
+                                .zip(&out_strides[first..])
+                                .map(|(c, s)| c * s)
+                                .sum::<usize>();
+                        dst[at..][..run].copy_from_slice(chunk);
+                        for ax in (0..last - first).rev() {
+                            coords[ax] += 1;
+                            if coords[ax] < shape[first + ax] {
+                                break;
+                            }
+                            coords[ax] = 0;
+                        }
+                    }
                 }
-                coords[ax] = 0;
-            }
-        }
+                Ok(())
+            },
+        )?;
         Ok(output)
     }
 }
