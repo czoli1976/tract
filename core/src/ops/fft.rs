@@ -2,7 +2,33 @@ use crate::internal::*;
 use num_complex::Complex;
 use rustfft::num_traits::{Float, FromPrimitive};
 use rustfft::{FftDirection, FftNum};
+use std::any::Any;
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use std::sync::Mutex;
 use tract_data::itertools::Itertools;
+use tract_linalg::multithread::par_chunks_mut;
+
+/// Process-wide cache of rustfft plans keyed by scalar type, length and direction.
+///
+/// Planning is costly (twiddle tables, algorithm search) and depends only on the
+/// key, so every eval of every Fft / Stft / Istft node shares one plan. Plans are
+/// `Send + Sync` and are used concurrently across frames. The cache is never
+/// evicted; models use a handful of distinct lengths.
+fn cached_plan<T: FftNum>(len: usize, direction: FftDirection) -> Arc<dyn rustfft::Fft<T>> {
+    type Plans = HashMap<(TypeId, usize, bool), Box<dyn Any + Send + Sync>>;
+    static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(Default::default);
+    let key = (TypeId::of::<T>(), len, direction == FftDirection::Inverse);
+    PLANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert_with(|| Box::new(rustfft::FftPlanner::<T>::new().plan_fft(len, direction)))
+        .downcast_ref::<Arc<dyn rustfft::Fft<T>>>()
+        .expect("plan cache keyed by scalar type")
+        .clone()
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Fft {
@@ -15,34 +41,46 @@ impl Fft {
         &self,
         tensor: &mut Tensor,
     ) -> TractResult<()> {
-        let mut iterator_shape: TVec<usize> = tensor.shape().into();
-        iterator_shape.pop(); // last dim is [re, im]
-        iterator_shape[self.axis] = 1;
-        let len = tensor.shape()[self.axis];
+        let shape: TVec<usize> = tensor.shape().into();
+        let len = shape[self.axis];
         let direction = if self.inverse { FftDirection::Inverse } else { FftDirection::Forward };
-        let fft = rustfft::FftPlanner::new().plan_fft(len, direction);
+        let fft = cached_plan::<T>(len, direction);
+        let row_len: usize = shape[self.axis..].iter().product();
         let mut tensor_plain = tensor.try_as_plain_ram_mut()?;
-        let mut array = tensor_plain.to_array_view_mut::<T>()?;
-        let mut v = Vec::with_capacity(len);
-        for coords in tract_ndarray::indices(&*iterator_shape) {
-            v.clear();
-            let mut slice = array.slice_each_axis_mut(|ax| {
-                if ax.axis.index() == self.axis || ax.stride == 1 {
-                    // ax.stride == 1 => last dim
-                    (..).into()
-                } else {
-                    let c = coords[ax.axis.index()] as isize;
-                    (c..=c).into()
-                }
-            });
-            v.extend(slice.iter().tuples().map(|(r, i)| Complex::new(*r, *i)));
-            fft.process(&mut v);
-            slice
-                .iter_mut()
-                .zip(v.iter().flat_map(|cmpl| [cmpl.re, cmpl.im].into_iter()))
-                .for_each(|(s, v)| *s = v);
+        let data = tensor_plain.as_slice_mut::<T>()?;
+        if data.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let total = data.len();
+        par_chunks_mut(data, row_len, total, |_, chunk| {
+            let mut chunk_shape: TVec<usize> = tvec![chunk.len() / row_len];
+            chunk_shape.extend_from_slice(&shape[self.axis..]);
+            let mut array = tract_ndarray::ArrayViewMutD::from_shape(&*chunk_shape, chunk)?;
+            let complex_axis = chunk_shape.len() - 1;
+            let mut iterator_shape = chunk_shape.clone();
+            iterator_shape.pop();
+            iterator_shape[1] = 1;
+            let mut v = Vec::with_capacity(len);
+            for coords in tract_ndarray::indices(&*iterator_shape) {
+                v.clear();
+                let mut slice = array.slice_each_axis_mut(|ax| {
+                    let ix = ax.axis.index();
+                    if ix == 1 || ix == complex_axis {
+                        (..).into()
+                    } else {
+                        let c = coords[ix] as isize;
+                        (c..=c).into()
+                    }
+                });
+                v.extend(slice.iter().tuples().map(|(r, i)| Complex::new(*r, *i)));
+                fft.process(&mut v);
+                slice
+                    .iter_mut()
+                    .zip(v.iter().flat_map(|cmpl| [cmpl.re, cmpl.im].into_iter()))
+                    .for_each(|(s, v)| *s = v);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -167,76 +205,87 @@ impl Stft {
         output_shape.insert(self.axis + 1, self.frame);
         let mut output = unsafe { Tensor::uninitialized::<T>(&output_shape)? };
 
-        let mut iterator_shape: TVec<usize> = input.shape().into();
-        iterator_shape.pop(); // last dim is [re, im]
-        iterator_shape[self.axis] = 1;
-
+        let in_shape = input.shape();
+        let inner_shape: TVec<usize> = in_shape[self.axis + 1..rank - 1].into();
         let in_strides: TVec<usize> = input.strides().iter().map(|s| *s as usize).collect();
         let out_strides: TVec<usize> = output.strides().iter().map(|s| *s as usize).collect();
         let time_stride = in_strides[self.axis];
-        let frame_stride = out_strides[self.axis];
         let bin_stride = out_strides[self.axis + 1];
+        let row_len = out_strides[self.axis];
 
         let window = self.padded_window::<T>()?;
-        let fft = rustfft::FftPlanner::new().plan_fft_forward(self.frame);
+        let fft = cached_plan::<T>(self.frame, FftDirection::Forward);
 
         let input_plain = input.try_as_plain_ram()?;
         let data = input_plain.as_slice::<T>()?;
         let mut output_plain = output.try_as_plain_ram_mut()?;
         let out = output_plain.as_slice_mut::<T>()?;
+        if out.is_empty() {
+            return Ok(output);
+        }
+        let total = out.len();
 
-        let mut v = Vec::with_capacity(self.frame);
-        for coords in tract_ndarray::indices(&*iterator_shape) {
-            let mut in_base = 0;
-            let mut out_base = 0;
-            for i in (0..rank - 1).filter(|i| *i != self.axis) {
-                in_base += coords[i] * in_strides[i];
-                out_base += coords[i] * out_strides[i + usize::from(i > self.axis)];
-            }
-            for f in 0..frames {
-                let src = in_base + f * self.stride * time_stride;
-                v.clear();
-                if time_stride == 2 {
-                    v.extend(
-                        data[src..src + 2 * self.frame]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|c| Complex::new(c[0], c[1])),
-                    );
-                } else {
-                    v.extend((0..self.frame).map(|k| {
-                        let o = src + k * time_stride;
-                        Complex::new(data[o], data[o + 1])
-                    }));
+        par_chunks_mut(out, row_len, total, |first_row, chunk| {
+            let mut v = Vec::with_capacity(self.frame);
+            for (r, row) in chunk.chunks_mut(row_len).enumerate() {
+                let row_ix = first_row + r;
+                let f = row_ix % frames;
+                let mut outer = row_ix / frames;
+                let mut row_src = f * self.stride * time_stride;
+                for i in (0..self.axis).rev() {
+                    row_src += (outer % in_shape[i]) * in_strides[i];
+                    outer /= in_shape[i];
                 }
-                if let Some(window) = &window {
-                    v.iter_mut().zip(window).for_each(|(v, w)| {
-                        v.re = v.re * *w;
-                        v.im = v.im * *w;
-                    });
-                }
-                fft.process(&mut v);
-                let dst = out_base + f * frame_stride;
-                if bin_stride == 2 {
-                    out[dst..dst + 2 * self.frame]
-                        .as_chunks_mut::<2>()
-                        .0
-                        .iter_mut()
-                        .zip(&v)
-                        .for_each(|(o, c)| {
-                            o[0] = c.re;
-                            o[1] = c.im;
+                for coords in tract_ndarray::indices(&*inner_shape) {
+                    let mut src = row_src;
+                    let mut dst = 0;
+                    for j in 0..inner_shape.len() {
+                        src += coords[j] * in_strides[self.axis + 1 + j];
+                        dst += coords[j] * out_strides[self.axis + 2 + j];
+                    }
+                    v.clear();
+                    if time_stride == 2 {
+                        v.extend(
+                            data[src..src + 2 * self.frame]
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|c| Complex::new(c[0], c[1])),
+                        );
+                    } else {
+                        v.extend((0..self.frame).map(|k| {
+                            let o = src + k * time_stride;
+                            Complex::new(data[o], data[o + 1])
+                        }));
+                    }
+                    if let Some(window) = &window {
+                        v.iter_mut().zip(window).for_each(|(v, w)| {
+                            v.re = v.re * *w;
+                            v.im = v.im * *w;
                         });
-                } else {
-                    for (k, c) in v.iter().enumerate() {
-                        let o = dst + k * bin_stride;
-                        out[o] = c.re;
-                        out[o + 1] = c.im;
+                    }
+                    fft.process(&mut v);
+                    if bin_stride == 2 {
+                        row[dst..dst + 2 * self.frame]
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(&v)
+                            .for_each(|(o, c)| {
+                                o[0] = c.re;
+                                o[1] = c.im;
+                            });
+                    } else {
+                        for (k, c) in v.iter().enumerate() {
+                            let o = dst + k * bin_stride;
+                            row[o] = c.re;
+                            row[o + 1] = c.im;
+                        }
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(output)
     }
 }
@@ -458,7 +507,7 @@ impl Istft {
         let bin_in_stride = in_strides[self.axis + 1];
         let time_out_stride = out_strides[self.axis];
 
-        let fft = rustfft::FftPlanner::new().plan_fft_inverse(self.frame);
+        let fft = cached_plan::<T>(self.frame, FftDirection::Inverse);
         // rustfft's inverse is unnormalised. The FX SDK `FFT.irfft` divides by N;
         // DFN3 then multiplies synthesis by N (`IstftNorm::ScaleN`), which is the
         // raw inverse. WindowProduct / None keep the 1/N convention.
