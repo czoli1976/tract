@@ -1,0 +1,20 @@
+version 1.0;
+
+extension tract_registry tract_core;
+
+# STFT over a batched signal (contiguous frames on `fast`, strided on `strided`
+# where an inner axis sits between time and [re, im]), then an FFT over the
+# frame axis. Large enough (4 x 57 frames x 64 bins) to cross the threading
+# threshold. runme.sh asserts the threaded outputs are bit-identical to the
+# same-platform single-threaded run.
+graph parallel_fft(data, data_inner) -> (fast, strided, spectrum)
+{
+    data = external<scalar>(shape = [4, 960, 2]);
+    data_inner = external<scalar>(shape = [3, 960, 5, 2]);
+
+    window = [0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25];
+
+    fast = tract_core_stft(data, axis = 1, frame = 64, stride = 16, window = window);
+    strided = tract_core_stft(data_inner, axis = 1, frame = 64, stride = 16);
+    spectrum = tract_core_fft(fast, axis = 1, inverse = false);
+}
