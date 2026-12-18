@@ -76,6 +76,7 @@ pub(super) fn try_wire(
         pad_left: padding[1].pad_before,
         oh: padding[0].convoluted,
         ow: padding[1].convoluted,
+        avx512: isa.has(Isa::X86_64Avx512f),
     };
     let Some(weights) = model.outlet_fact(node.inputs[1])?.konst.as_ref() else {
         return Ok(None);
