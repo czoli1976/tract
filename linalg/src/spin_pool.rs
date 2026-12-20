@@ -46,6 +46,13 @@ tract_data::declare_knob!(
     "On aarch64, poll with a busy loop between spin-pool regions instead of waiting for the next region with WFE."
 );
 
+tract_data::declare_knob!(
+    global TRACT_SPIN_POOL_CALLER_QOS,
+    bool,
+    false,
+    "On Apple targets, also raise the thread that builds a spin pool to the user-interactive QoS class, as its workers are."
+);
+
 const COUNT_MASK: u64 = 0xFFFF;
 const CLOSED: u64 = 1 << 16;
 const EPOCH_SHIFT: u32 = 17;
@@ -400,6 +407,9 @@ impl SpinPool {
     /// and [`prefer_performance_cores`]). Fails where threads cannot be spawned.
     pub fn new(threads: usize, name: &str) -> std::io::Result<SpinPool> {
         let threads = pool_width(threads);
+        if TRACT_SPIN_POOL_CALLER_QOS.get() {
+            prefer_performance_cores();
+        }
         let shared = Arc::new(Shared {
             state: AtomicU64::new(CLOSED),
             task: Mutex::new(None),
