@@ -39,6 +39,13 @@ tract_data::declare_knob!(
     "On Apple targets, keep the requested spin-pool width beyond the performance cores and leave workers at the default QoS class instead of user-interactive."
 );
 
+tract_data::declare_knob!(
+    global TRACT_DISABLE_SPIN_POOL_WFE,
+    bool,
+    false,
+    "On aarch64, poll with a busy loop between spin-pool regions instead of waiting for the next region with WFE."
+);
+
 const COUNT_MASK: u64 = 0xFFFF;
 const CLOSED: u64 = 1 << 16;
 const EPOCH_SHIFT: u32 = 17;
@@ -114,13 +121,21 @@ impl Shared {
 
     fn idle(&self, seen: u64) {
         let spin = Duration::from_nanos(self.spin_ns.load(Ordering::Relaxed));
+        let wfe = cfg!(target_arch = "aarch64") && !TRACT_DISABLE_SPIN_POOL_WFE.get();
         let start = Instant::now();
         while start.elapsed() < spin {
             for _ in 0..64 {
-                if self.fresh(seen) || self.shutdown.load(Ordering::Relaxed) {
+                let s = self.state.load(Ordering::Acquire);
+                if (s & CLOSED == 0 && s >> EPOCH_SHIFT != seen)
+                    || self.shutdown.load(Ordering::Relaxed)
+                {
                     return;
                 }
-                std::hint::spin_loop();
+                if wfe {
+                    wait_for_write(&self.state, s);
+                } else {
+                    std::hint::spin_loop();
+                }
             }
         }
         let guard = self.sleep_lock.lock().unwrap();
@@ -138,6 +153,32 @@ impl Shared {
             self.wake.notify_all();
         }
     }
+}
+
+/// Waits, in a low-power state, until `state` may no longer hold `observed`.
+///
+/// Arms the exclusive monitor on `state` and sleeps with WFE unless it already
+/// changed; a store to its cache line, an event or an interrupt wakes the core,
+/// so a return says nothing about the value and the caller reloads it.
+fn wait_for_write(state: &AtomicU64, observed: u64) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: an exclusive load of a valid, aligned u64 and a WFE; neither
+    // writes memory, and the monitor they leave armed is harmless.
+    unsafe {
+        std::arch::asm!(
+            "ldxr {v}, [{p}]",
+            "cmp {v}, {o}",
+            "b.ne 2f",
+            "wfe",
+            "2:",
+            p = in(reg) state.as_ptr(),
+            o = in(reg) observed,
+            v = out(reg) _,
+            options(nostack, readonly),
+        );
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (state, observed);
 }
 
 /// Picks the workers' spin from the time the pool's caller takes per region.
@@ -495,6 +536,8 @@ impl SpinPool {
 impl Drop for SpinPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        let state = self.shared.state.load(Ordering::SeqCst);
+        self.shared.state.store(state, Ordering::SeqCst);
         {
             let _guard = self.shared.sleep_lock.lock().unwrap();
             self.shared.wake.notify_all();
