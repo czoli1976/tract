@@ -147,14 +147,16 @@ impl Shared {
 /// [`SpinTuner::MAX_INTERVAL`] so a caller idle between inferences does not
 /// swamp it. That interval holds both what spinning saves (wake-ups) and what
 /// it costs (a slower serial path). After each switch the tuner ignores
-/// regions for [`SpinTuner::SETTLE`], as the previous spin's effect on clock
-/// and power state outlasts it. The tuner tries every candidate of
-/// [`SpinTuner::SPINS`] for one window, keeps the cheapest for
-/// [`SpinTuner::EXPLOIT`] windows, then tries them all again; a candidate's
-/// cost is the mean of its last two windows.
+/// regions for [`SpinTuner::SETTLE`], as the previous spin's effect outlasts
+/// it. The tuner tries every candidate of [`SpinTuner::SPINS`] for one window,
+/// keeps the cheapest for [`SpinTuner::EXPLOIT`] windows, then tries them all
+/// again. The first round only warms up and records nothing; a candidate's
+/// cost is the lowest of its last [`SpinTuner::KEPT`] windows, as interference
+/// only ever adds time.
 #[derive(Debug)]
 struct SpinTuner {
-    costs: [Option<f64>; SpinTuner::SPINS.len()],
+    costs: [[f64; SpinTuner::KEPT]; SpinTuner::SPINS.len()],
+    rounds: usize,
     current: usize,
     exploring: bool,
     windows_left: usize,
@@ -171,14 +173,16 @@ impl SpinTuner {
         Duration::from_micros(50),
         Duration::from_micros(200),
     ];
-    const WINDOW: usize = 2048;
-    const EXPLOIT: usize = 16;
-    const MAX_INTERVAL: Duration = Duration::from_millis(1);
+    const WINDOW: usize = 512;
+    const EXPLOIT: usize = 8;
+    const KEPT: usize = 3;
+    const MAX_INTERVAL: Duration = Duration::from_millis(10);
     const SETTLE: Duration = Duration::from_millis(100);
 
     fn new() -> SpinTuner {
         SpinTuner {
-            costs: [None; Self::SPINS.len()],
+            costs: [[f64::INFINITY; Self::KEPT]; Self::SPINS.len()],
+            rounds: 0,
             current: 0,
             exploring: true,
             windows_left: Self::SPINS.len(),
@@ -210,12 +214,20 @@ impl SpinTuner {
         self.regions = 0;
         self.elapsed = Duration::ZERO;
         self.settle_until = Some(now + Self::SETTLE);
-        let slot = &mut self.costs[self.current];
-        *slot = Some(slot.map_or(cost, |previous| (previous + cost) / 2.0));
+        if self.rounds > 0 || !self.exploring {
+            let kept = &mut self.costs[self.current];
+            kept.rotate_right(1);
+            kept[0] = cost;
+        }
         self.windows_left -= 1;
         if self.exploring && self.windows_left > 0 {
             self.current += 1;
+        } else if self.exploring && self.rounds == 0 {
+            self.rounds = 1;
+            self.windows_left = Self::SPINS.len();
+            self.current = 0;
         } else if self.exploring {
+            self.rounds += 1;
             self.exploring = false;
             self.windows_left = Self::EXPLOIT;
             self.current = self.cheapest();
@@ -228,12 +240,8 @@ impl SpinTuner {
     }
 
     fn cheapest(&self) -> usize {
-        (0..Self::SPINS.len())
-            .min_by(|&a, &b| {
-                let cost = |i: usize| self.costs[i].unwrap_or(f64::INFINITY);
-                cost(a).total_cmp(&cost(b))
-            })
-            .unwrap_or(0)
+        let cost = |i: usize| self.costs[i].iter().copied().fold(f64::INFINITY, f64::min);
+        (0..Self::SPINS.len()).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap_or(0)
     }
 }
 
@@ -440,15 +448,30 @@ mod tests {
         let mut tuner = SpinTuner::new();
         let mut now = Instant::now();
         let mut picked = vec![];
-        while picked.len() < SpinTuner::SPINS.len() {
+        let n = SpinTuner::SPINS.len();
+        while picked.len() < 2 * n {
             let interval = if tuner.spin() == SpinTuner::SPINS[1] { 10 } else { 12 };
             now += Duration::from_micros(interval);
             if let Some(spin) = tuner.on_open(now) {
                 picked.push(spin);
             }
         }
-        assert_eq!(picked[..SpinTuner::SPINS.len() - 1], SpinTuner::SPINS[1..]);
-        assert_eq!(picked[SpinTuner::SPINS.len() - 1], SpinTuner::SPINS[1]);
+        assert_eq!(picked[..n - 1], SpinTuner::SPINS[1..]);
+        assert_eq!(picked[n - 1], SpinTuner::SPINS[0]);
+        assert_eq!(picked[n..2 * n - 1], SpinTuner::SPINS[1..]);
+        assert_eq!(picked[2 * n - 1], SpinTuner::SPINS[1]);
+    }
+
+    #[test]
+    fn tuner_ignores_the_warm_up_round() {
+        let mut tuner = SpinTuner::new();
+        let mut now = Instant::now();
+        let mut switches = 0;
+        while switches < SpinTuner::SPINS.len() {
+            now += Duration::from_micros(10);
+            switches += tuner.on_open(now).is_some() as usize;
+        }
+        assert!(tuner.costs.iter().flatten().all(|c| c.is_infinite()));
     }
 
     #[test]
