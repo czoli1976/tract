@@ -75,6 +75,13 @@ impl Executor {
         }
     }
 
+    /// An executor handing each region to Grand Central Dispatch, `n` sizing the
+    /// work split. Apple targets only.
+    #[cfg(all(feature = "multithread-mm", target_vendor = "apple"))]
+    pub fn gcd(n: usize) -> Executor {
+        Executor::Spin(Arc::new(SpinPool::gcd(n)))
+    }
+
     /// Threads a parallel region of this executor runs on.
     pub fn threads(&self) -> usize {
         match self {

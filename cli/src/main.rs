@@ -238,6 +238,7 @@ fn main() -> TractResult<()> {
 
         .arg(arg!(--"threads" [THREADS] "Setup a thread pool for computing. 0 will guess the number of physical cores"))
         .arg(arg!(--"spin-pool" "With --threads, run on a spin pool whose calling thread takes part, instead of rayon"))
+        .arg(arg!(--"gcd-pool" "With --threads, on Apple targets, run parallel regions on Grand Central Dispatch instead of rayon"))
         .arg(arg!(--"threading-threshold" [ELEMENTS] "Element-count below which row-parallel ops (softmax, norm, elementwise) run inline. 0 always threads"))
 
         .arg(arg!(-O --optimize "Optimize before running"))
@@ -1109,6 +1110,13 @@ fn handle(matches: clap::ArgMatches, probe: Option<&Probe>) -> TractResult<()> {
         let threads = if threads == 0 { num_cpus::get_physical() } else { threads };
         let executor = if matches.get_flag("spin-pool") {
             multithread::Executor::spin(threads)
+        } else if matches.get_flag("gcd-pool") {
+            #[cfg(target_vendor = "apple")]
+            {
+                multithread::Executor::gcd(threads)
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            bail!("--gcd-pool needs an Apple target")
         } else {
             multithread::Executor::multithread(threads)
         };

@@ -269,6 +269,53 @@ fn prefer_performance_cores() {
     }
 }
 
+/// Runs `task(i)` for `i` in `0..n` with `dispatch_apply_f` on the
+/// user-interactive global queue, resuming a task's panic on the caller once
+/// every iteration has returned.
+#[cfg(target_vendor = "apple")]
+fn gcd_apply(n: usize, task: &(dyn Fn(usize) + Sync + '_)) {
+    use std::ffi::c_void;
+
+    struct Region<'a> {
+        task: &'a (dyn Fn(usize) + Sync + 'a),
+        panic: Mutex<Option<Box<dyn Any + Send>>>,
+    }
+
+    unsafe extern "C" {
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+        fn dispatch_apply_f(
+            iterations: usize,
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void, usize),
+        );
+    }
+
+    unsafe extern "C" fn iteration(context: *mut c_void, i: usize) {
+        // SAFETY: `context` is the `Region` below, alive until dispatch_apply_f returns.
+        let region = unsafe { &*(context as *const Region) };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| (region.task)(i))) {
+            region.panic.lock().unwrap().get_or_insert(payload);
+        }
+    }
+
+    if n <= 1 {
+        (0..n).for_each(task);
+        return;
+    }
+    const QOS_CLASS_USER_INTERACTIVE: isize = 0x21;
+    let region = Region { task, panic: Mutex::new(None) };
+    // SAFETY: dispatch_apply_f returns once every iteration has run, so the
+    // context outlives every call to `iteration`, which never unwinds.
+    unsafe {
+        let queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_apply_f(n, queue, &region as *const Region as *mut c_void, iteration);
+    }
+    if let Some(payload) = region.panic.into_inner().unwrap() {
+        resume_unwind(payload);
+    }
+}
+
 /// A fixed-size fork-join pool whose calling thread takes part in each region.
 /// See the module documentation for the scheduling contract.
 pub struct SpinPool {
@@ -277,6 +324,8 @@ pub struct SpinPool {
     submit: Mutex<Option<SpinTuner>>,
     threads: usize,
     handles: Vec<JoinHandle<()>>,
+    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    gcd: bool,
 }
 
 impl std::fmt::Debug for SpinPool {
@@ -315,7 +364,8 @@ impl SpinPool {
                 Some(tuner)
             }
         };
-        let mut pool = SpinPool { shared, submit: Mutex::new(tuner), threads, handles: vec![] };
+        let mut pool =
+            SpinPool { shared, submit: Mutex::new(tuner), threads, handles: vec![], gcd: false };
         for i in 1..threads {
             let shared = pool.shared.clone();
             let handle =
@@ -326,6 +376,18 @@ impl SpinPool {
             pool.handles.push(handle);
         }
         Ok(pool)
+    }
+
+    /// A pool that hands each region to Grand Central Dispatch's
+    /// user-interactive global queue with `dispatch_apply_f` instead of its own
+    /// workers. `threads` only sizes the work split: GCD picks the threads, the
+    /// caller among them. Apple targets only.
+    #[cfg(target_vendor = "apple")]
+    pub fn gcd(threads: usize) -> SpinPool {
+        let mut pool = SpinPool::new(1, "tract-gcd").expect("a one-thread pool spawns nothing");
+        pool.threads = pool_width(threads);
+        pool.gcd = true;
+        pool
     }
 
     /// Threads a region runs on, the caller included.
@@ -352,6 +414,10 @@ impl SpinPool {
     }
 
     fn run_infallible<'t>(&self, n: usize, task: &'t (dyn Fn(usize) + Sync + 't)) {
+        #[cfg(target_vendor = "apple")]
+        if self.gcd {
+            return gcd_apply(n, task);
+        }
         let busy = IN_REGION.get();
         let guard =
             if n <= 1 || self.threads <= 1 || busy { None } else { self.submit.try_lock().ok() };
