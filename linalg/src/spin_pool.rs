@@ -3,9 +3,11 @@
 //! Each region is a flat list of `n` tasks, claimed by index from a shared
 //! counter. The calling thread claims tasks like any worker, so a pool of `n`
 //! threads keeps `n` cores busy with `n - 1` spawned workers. Between regions,
-//! workers spin for [`TRACT_SPIN_POOL_SPIN_US`] microseconds before parking, so
-//! the back-to-back regions of a plan run reach running threads instead of
-//! waking parked ones.
+//! workers spin for a while before parking, so the back-to-back regions of a
+//! plan run reach running threads instead of waking parked ones. A spinning
+//! worker can also slow the thread running the serial work between regions,
+//! as on Apple silicon, so the spin is tuned at run time by [`SpinTuner`]
+//! unless [`TRACT_SPIN_POOL_SPIN_US`] fixes it.
 //!
 //! A worker that has not picked a region up by the time the caller has claimed
 //! every task is not waited for: the caller only waits for the workers that
@@ -25,9 +27,9 @@ use tract_data::internal::TractResult;
 
 tract_data::declare_knob!(
     global TRACT_SPIN_POOL_SPIN_US,
-    usize,
-    500,
-    "Microseconds an idle spin-pool worker keeps polling for the next parallel region before parking. 0 parks at once."
+    Option<usize>,
+    None,
+    "Microseconds an idle spin-pool worker keeps polling for the next parallel region before parking. 0 parks at once. Unset tunes the spin at run time."
 );
 
 const COUNT_MASK: u64 = 0xFFFF;
@@ -51,7 +53,7 @@ struct Shared {
     wake: Condvar,
     shutdown: AtomicBool,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
-    spin: Duration,
+    spin_ns: AtomicU64,
 }
 
 impl Shared {
@@ -104,8 +106,9 @@ impl Shared {
     }
 
     fn idle(&self, seen: u64) {
+        let spin = Duration::from_nanos(self.spin_ns.load(Ordering::Relaxed));
         let start = Instant::now();
-        while start.elapsed() < self.spin {
+        while start.elapsed() < spin {
             for _ in 0..64 {
                 if self.fresh(seen) || self.shutdown.load(Ordering::Relaxed) {
                     return;
@@ -130,11 +133,100 @@ impl Shared {
     }
 }
 
+/// Picks the workers' spin from the time the pool's caller takes per region.
+///
+/// Regions are counted in windows of [`SpinTuner::WINDOW`]; a window's cost is
+/// the mean interval between consecutive region opens, each capped at
+/// [`SpinTuner::MAX_INTERVAL`] so a caller idle between inferences does not
+/// swamp it. That interval holds both what spinning saves (wake-ups) and what
+/// it costs (a slower serial path). The tuner tries every candidate of
+/// [`SpinTuner::SPINS`] for one window, keeps the cheapest for
+/// [`SpinTuner::EXPLOIT`] windows, then tries them all again; a candidate's
+/// cost is the mean of its last two windows.
+#[derive(Debug)]
+struct SpinTuner {
+    costs: [Option<f64>; SpinTuner::SPINS.len()],
+    current: usize,
+    exploring: bool,
+    windows_left: usize,
+    last_open: Option<Instant>,
+    regions: usize,
+    elapsed: Duration,
+}
+
+impl SpinTuner {
+    const SPINS: [Duration; 4] = [
+        Duration::ZERO,
+        Duration::from_micros(20),
+        Duration::from_micros(50),
+        Duration::from_micros(200),
+    ];
+    const WINDOW: usize = 2048;
+    const EXPLOIT: usize = 16;
+    const MAX_INTERVAL: Duration = Duration::from_millis(1);
+
+    fn new() -> SpinTuner {
+        SpinTuner {
+            costs: [None; Self::SPINS.len()],
+            current: 0,
+            exploring: true,
+            windows_left: Self::SPINS.len(),
+            last_open: None,
+            regions: 0,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn spin(&self) -> Duration {
+        Self::SPINS[self.current]
+    }
+
+    /// Records a region opening at `now`; returns the spin to switch to when a
+    /// window just closed.
+    fn on_open(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(last) = self.last_open.replace(now) {
+            self.elapsed += now.saturating_duration_since(last).min(Self::MAX_INTERVAL);
+            self.regions += 1;
+        }
+        if self.regions < Self::WINDOW {
+            return None;
+        }
+        let cost = self.elapsed.as_secs_f64() / self.regions as f64;
+        self.regions = 0;
+        self.elapsed = Duration::ZERO;
+        let slot = &mut self.costs[self.current];
+        *slot = Some(slot.map_or(cost, |previous| (previous + cost) / 2.0));
+        self.windows_left -= 1;
+        if self.exploring && self.windows_left > 0 {
+            self.current += 1;
+        } else if self.exploring {
+            self.exploring = false;
+            self.windows_left = Self::EXPLOIT;
+            self.current = self.cheapest();
+        } else if self.windows_left == 0 {
+            self.exploring = true;
+            self.windows_left = Self::SPINS.len();
+            self.current = 0;
+        }
+        Some(self.spin())
+    }
+
+    fn cheapest(&self) -> usize {
+        (0..Self::SPINS.len())
+            .min_by(|&a, &b| {
+                let cost = |i: usize| self.costs[i].unwrap_or(f64::INFINITY);
+                cost(a).total_cmp(&cost(b))
+            })
+            .unwrap_or(0)
+    }
+}
+
 /// A fixed-size fork-join pool whose calling thread takes part in each region.
 /// See the module documentation for the scheduling contract.
 pub struct SpinPool {
     shared: Arc<Shared>,
-    submit: Mutex<()>,
+    /// Serialises regions; holds the spin tuner unless the spin is fixed.
+    submit: Mutex<Option<SpinTuner>>,
     threads: usize,
     handles: Vec<JoinHandle<()>>,
 }
@@ -160,9 +252,20 @@ impl SpinPool {
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
             panic: Mutex::new(None),
-            spin: Duration::from_micros(TRACT_SPIN_POOL_SPIN_US.get() as u64),
+            spin_ns: AtomicU64::new(0),
         });
-        let mut pool = SpinPool { shared, submit: Mutex::new(()), threads, handles: vec![] };
+        let tuner = match TRACT_SPIN_POOL_SPIN_US.get() {
+            Some(us) => {
+                shared.spin_ns.store(us as u64 * 1000, Ordering::Relaxed);
+                None
+            }
+            None => {
+                let tuner = SpinTuner::new();
+                shared.spin_ns.store(tuner.spin().as_nanos() as u64, Ordering::Relaxed);
+                Some(tuner)
+            }
+        };
+        let mut pool = SpinPool { shared, submit: Mutex::new(tuner), threads, handles: vec![] };
         for i in 1..threads {
             let shared = pool.shared.clone();
             let handle =
@@ -201,11 +304,14 @@ impl SpinPool {
         let busy = IN_REGION.get();
         let guard =
             if n <= 1 || self.threads <= 1 || busy { None } else { self.submit.try_lock().ok() };
-        let Some(_guard) = guard else {
+        let Some(mut guard) = guard else {
             (0..n).for_each(task);
             return;
         };
         let shared = &*self.shared;
+        if let Some(spin) = guard.as_mut().and_then(|tuner| tuner.on_open(Instant::now())) {
+            shared.spin_ns.store(spin.as_nanos() as u64, Ordering::Relaxed);
+        }
         // SAFETY: the reference is published to workers only between the open
         // and the close below, and `run_infallible` does not return (nor unwind)
         // before every worker that attached in that window has detached, after
@@ -268,6 +374,31 @@ impl Drop for SpinPool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn tuner_settles_on_the_cheapest_spin() {
+        let mut tuner = SpinTuner::new();
+        let mut now = Instant::now();
+        let mut picked = vec![];
+        for _ in 0..(SpinTuner::SPINS.len() + 1) * SpinTuner::WINDOW + 1 {
+            let interval = if tuner.spin() == SpinTuner::SPINS[1] { 10 } else { 12 };
+            now += Duration::from_micros(interval);
+            if let Some(spin) = tuner.on_open(now) {
+                picked.push(spin);
+            }
+        }
+        assert_eq!(picked[..SpinTuner::SPINS.len() - 1], SpinTuner::SPINS[1..]);
+        assert_eq!(picked[SpinTuner::SPINS.len() - 1], SpinTuner::SPINS[1]);
+    }
+
+    #[test]
+    fn tuner_caps_idle_intervals() {
+        let mut tuner = SpinTuner::new();
+        let start = Instant::now();
+        tuner.on_open(start);
+        tuner.on_open(start + Duration::from_secs(5));
+        assert_eq!(tuner.elapsed, SpinTuner::MAX_INTERVAL);
+    }
 
     #[test]
     fn every_task_runs_once() {
