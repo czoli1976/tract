@@ -335,15 +335,21 @@ fn prefer_performance_cores() {
     }
 }
 
-/// Runs `task(i)` for `i` in `0..n` with `dispatch_apply_f` on the
-/// user-interactive global queue, resuming a task's panic on the caller once
-/// every iteration has returned.
+/// Runs `task(i)` for `i` in `0..n` on at most `width` threads with
+/// `dispatch_apply_f` on the user-interactive global queue, resuming a task's
+/// panic on the caller once every iteration has returned.
+///
+/// GCD sizes an apply by the QoS class's active parallelism, every core, and
+/// only clamps it to the iteration count; so the apply gets `width` iterations,
+/// the caller running one, and each claims tasks from a shared counter.
 #[cfg(target_vendor = "apple")]
-fn gcd_apply(n: usize, task: &(dyn Fn(usize) + Sync + '_)) {
+fn gcd_apply(n: usize, width: usize, task: &(dyn Fn(usize) + Sync + '_)) {
     use std::ffi::c_void;
 
     struct Region<'a> {
         task: &'a (dyn Fn(usize) + Sync + 'a),
+        n: usize,
+        next: AtomicUsize,
         panic: Mutex<Option<Box<dyn Any + Send>>>,
     }
 
@@ -357,10 +363,20 @@ fn gcd_apply(n: usize, task: &(dyn Fn(usize) + Sync + '_)) {
         );
     }
 
-    unsafe extern "C" fn iteration(context: *mut c_void, i: usize) {
+    unsafe extern "C" fn iteration(context: *mut c_void, _: usize) {
         // SAFETY: `context` is the `Region` below, alive until dispatch_apply_f returns.
         let region = unsafe { &*(context as *const Region) };
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| (region.task)(i))) {
+        let claim = || {
+            loop {
+                let i = region.next.fetch_add(1, Ordering::Relaxed);
+                if i >= region.n {
+                    break;
+                }
+                (region.task)(i);
+            }
+        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(claim)) {
+            region.next.store(usize::MAX / 2, Ordering::Relaxed);
             region.panic.lock().unwrap().get_or_insert(payload);
         }
     }
@@ -370,12 +386,13 @@ fn gcd_apply(n: usize, task: &(dyn Fn(usize) + Sync + '_)) {
         return;
     }
     const QOS_CLASS_USER_INTERACTIVE: isize = 0x21;
-    let region = Region { task, panic: Mutex::new(None) };
+    let region = Region { task, n, next: AtomicUsize::new(0), panic: Mutex::new(None) };
     // SAFETY: dispatch_apply_f returns once every iteration has run, so the
     // context outlives every call to `iteration`, which never unwinds.
     unsafe {
         let queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
-        dispatch_apply_f(n, queue, &region as *const Region as *mut c_void, iteration);
+        let context = &region as *const Region as *mut c_void;
+        dispatch_apply_f(width.clamp(1, n), queue, context, iteration);
     }
     if let Some(payload) = region.panic.into_inner().unwrap() {
         resume_unwind(payload);
@@ -485,7 +502,7 @@ impl SpinPool {
     fn run_infallible<'t>(&self, n: usize, task: &'t (dyn Fn(usize) + Sync + 't)) {
         #[cfg(target_vendor = "apple")]
         if self.gcd {
-            return gcd_apply(n, task);
+            return gcd_apply(n, self.threads, task);
         }
         let busy = IN_REGION.get();
         let guard =
