@@ -3,9 +3,10 @@
 //! Each region is a flat list of `n` tasks, claimed by index from a shared
 //! counter. The calling thread claims tasks like any worker, so a pool of `n`
 //! threads keeps `n` cores busy with `n - 1` spawned workers. Between regions,
-//! workers spin for [`TRACT_SPIN_POOL_SPIN_US`] microseconds before parking, so
-//! the back-to-back regions of a plan run reach running threads instead of
-//! waking parked ones.
+//! workers spin for a while before parking, so the back-to-back regions of a
+//! plan run reach running threads instead of waking parked ones. The spin
+//! defaults to [`default_spin`] for the pool's width; [`TRACT_SPIN_POOL_SPIN_US`]
+//! overrides it.
 //!
 //! A worker that has not picked a region up by the time the caller has claimed
 //! every task is not waited for: the caller only waits for the workers that
@@ -25,9 +26,9 @@ use tract_data::internal::TractResult;
 
 tract_data::declare_knob!(
     global TRACT_SPIN_POOL_SPIN_US,
-    usize,
-    500,
-    "Microseconds an idle spin-pool worker keeps polling for the next parallel region before parking. 0 parks at once."
+    Option<usize>,
+    None,
+    "Microseconds an idle spin-pool worker keeps polling for the next parallel region before parking. 0 parks at once. Unset picks a spin from the pool's width."
 );
 
 const COUNT_MASK: u64 = 0xFFFF;
@@ -130,6 +131,20 @@ impl Shared {
     }
 }
 
+/// The idle spin of a pool of `threads`. On Apple targets none up to two
+/// threads and 20 µs above: there a worker that stays awake joins every region,
+/// including matmuls too small to gain from a second thread, which with a single
+/// worker costs more than the wake-ups a spin saves. Elsewhere 500 µs.
+fn default_spin(threads: usize) -> Duration {
+    if !cfg!(target_vendor = "apple") {
+        Duration::from_micros(500)
+    } else if threads <= 2 {
+        Duration::ZERO
+    } else {
+        Duration::from_micros(20)
+    }
+}
+
 /// A fixed-size fork-join pool whose calling thread takes part in each region.
 /// See the module documentation for the scheduling contract.
 pub struct SpinPool {
@@ -160,7 +175,9 @@ impl SpinPool {
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
             panic: Mutex::new(None),
-            spin: Duration::from_micros(TRACT_SPIN_POOL_SPIN_US.get() as u64),
+            spin: TRACT_SPIN_POOL_SPIN_US
+                .get()
+                .map_or_else(|| default_spin(threads), |us| Duration::from_micros(us as u64)),
         });
         let mut pool = SpinPool { shared, submit: Mutex::new(()), threads, handles: vec![] };
         for i in 1..threads {
