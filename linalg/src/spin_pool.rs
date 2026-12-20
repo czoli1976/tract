@@ -146,7 +146,9 @@ impl Shared {
 /// the mean interval between consecutive region opens, each capped at
 /// [`SpinTuner::MAX_INTERVAL`] so a caller idle between inferences does not
 /// swamp it. That interval holds both what spinning saves (wake-ups) and what
-/// it costs (a slower serial path). The tuner tries every candidate of
+/// it costs (a slower serial path). After each switch the tuner ignores
+/// regions for [`SpinTuner::SETTLE`], as the previous spin's effect on clock
+/// and power state outlasts it. The tuner tries every candidate of
 /// [`SpinTuner::SPINS`] for one window, keeps the cheapest for
 /// [`SpinTuner::EXPLOIT`] windows, then tries them all again; a candidate's
 /// cost is the mean of its last two windows.
@@ -157,6 +159,7 @@ struct SpinTuner {
     exploring: bool,
     windows_left: usize,
     last_open: Option<Instant>,
+    settle_until: Option<Instant>,
     regions: usize,
     elapsed: Duration,
 }
@@ -171,6 +174,7 @@ impl SpinTuner {
     const WINDOW: usize = 2048;
     const EXPLOIT: usize = 16;
     const MAX_INTERVAL: Duration = Duration::from_millis(1);
+    const SETTLE: Duration = Duration::from_millis(100);
 
     fn new() -> SpinTuner {
         SpinTuner {
@@ -179,6 +183,7 @@ impl SpinTuner {
             exploring: true,
             windows_left: Self::SPINS.len(),
             last_open: None,
+            settle_until: None,
             regions: 0,
             elapsed: Duration::ZERO,
         }
@@ -191,7 +196,10 @@ impl SpinTuner {
     /// Records a region opening at `now`; returns the spin to switch to when a
     /// window just closed.
     fn on_open(&mut self, now: Instant) -> Option<Duration> {
-        if let Some(last) = self.last_open.replace(now) {
+        let settling = self.settle_until.is_some_and(|until| now < until);
+        if let Some(last) = self.last_open.replace(now)
+            && !settling
+        {
             self.elapsed += now.saturating_duration_since(last).min(Self::MAX_INTERVAL);
             self.regions += 1;
         }
@@ -201,6 +209,7 @@ impl SpinTuner {
         let cost = self.elapsed.as_secs_f64() / self.regions as f64;
         self.regions = 0;
         self.elapsed = Duration::ZERO;
+        self.settle_until = Some(now + Self::SETTLE);
         let slot = &mut self.costs[self.current];
         *slot = Some(slot.map_or(cost, |previous| (previous + cost) / 2.0));
         self.windows_left -= 1;
@@ -497,7 +506,7 @@ mod tests {
         let mut tuner = SpinTuner::new();
         let mut now = Instant::now();
         let mut picked = vec![];
-        for _ in 0..(SpinTuner::SPINS.len() + 1) * SpinTuner::WINDOW + 1 {
+        while picked.len() < SpinTuner::SPINS.len() {
             let interval = if tuner.spin() == SpinTuner::SPINS[1] { 10 } else { 12 };
             now += Duration::from_micros(interval);
             if let Some(spin) = tuner.on_open(now) {
@@ -506,6 +515,21 @@ mod tests {
         }
         assert_eq!(picked[..SpinTuner::SPINS.len() - 1], SpinTuner::SPINS[1..]);
         assert_eq!(picked[SpinTuner::SPINS.len() - 1], SpinTuner::SPINS[1]);
+    }
+
+    #[test]
+    fn tuner_ignores_regions_right_after_a_switch() {
+        let mut tuner = SpinTuner::new();
+        let mut now = Instant::now();
+        while tuner.on_open(now).is_none() {
+            now += Duration::from_micros(10);
+        }
+        now += Duration::from_micros(10);
+        tuner.on_open(now);
+        assert_eq!(tuner.regions, 0);
+        tuner.on_open(now + SpinTuner::SETTLE);
+        tuner.on_open(now + SpinTuner::SETTLE + Duration::from_micros(10));
+        assert_eq!(tuner.regions, 2);
     }
 
     #[test]
