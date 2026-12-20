@@ -231,6 +231,7 @@ impl SpinTuner {
             self.exploring = false;
             self.windows_left = Self::EXPLOIT;
             self.current = self.cheapest();
+            log::debug!("spin pool: keeping {:?} after round {}", self.spin(), self.rounds);
         } else if self.windows_left == 0 {
             self.exploring = true;
             self.windows_left = Self::SPINS.len();
