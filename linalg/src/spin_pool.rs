@@ -30,6 +30,13 @@ tract_data::declare_knob!(
     "Microseconds an idle spin-pool worker keeps polling for the next parallel region before parking. 0 parks at once."
 );
 
+tract_data::declare_knob!(
+    global TRACT_DISABLE_SPIN_POOL_PCORES,
+    bool,
+    false,
+    "On Apple targets, keep the requested spin-pool width beyond the performance cores and leave workers at the default QoS class instead of user-interactive."
+);
+
 const COUNT_MASK: u64 = 0xFFFF;
 const CLOSED: u64 = 1 << 16;
 const EPOCH_SHIFT: u32 = 17;
@@ -130,6 +137,47 @@ impl Shared {
     }
 }
 
+/// The pool width to build for a request of `threads`: capped at the
+/// performance cores on Apple targets with several core levels, so no worker
+/// spills onto an efficiency core, unless [`TRACT_DISABLE_SPIN_POOL_PCORES`].
+fn pool_width(threads: usize) -> usize {
+    let threads = threads.max(1);
+    #[cfg(target_vendor = "apple")]
+    if !TRACT_DISABLE_SPIN_POOL_PCORES.get()
+        && let Some(topology) = crate::topology::topology()
+        && topology.levels.len() > 1
+        && let Some(performance) = topology.performance()
+    {
+        return threads.min(performance.physical_cpus.max(1));
+    }
+    threads
+}
+
+/// Asks the scheduler to keep the current thread on performance cores.
+///
+/// Apple targets have no core affinity: the user-interactive QoS class is the
+/// lever that keeps a thread off the efficiency cores. A worker left there runs
+/// its share of every region several times slower than the caller, which then
+/// waits for it at each close. A no-op elsewhere, or under
+/// [`TRACT_DISABLE_SPIN_POOL_PCORES`].
+fn prefer_performance_cores() {
+    #[cfg(target_vendor = "apple")]
+    if !TRACT_DISABLE_SPIN_POOL_PCORES.get() {
+        const QOS_CLASS_USER_INTERACTIVE: std::ffi::c_uint = 0x21;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: std::ffi::c_uint,
+                relative_priority: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        // SAFETY: plain FFI call on the current thread with a valid QoS class.
+        let status = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+        if status != 0 {
+            log::debug!("spin pool: pthread_set_qos_class_self_np failed with {status}");
+        }
+    }
+}
+
 /// A fixed-size fork-join pool whose calling thread takes part in each region.
 /// See the module documentation for the scheduling contract.
 pub struct SpinPool {
@@ -147,9 +195,11 @@ impl std::fmt::Debug for SpinPool {
 
 impl SpinPool {
     /// A pool keeping `threads` cores busy: the caller plus `threads - 1`
-    /// spawned workers named `{name}-{i}`. Fails where threads cannot be spawned.
+    /// spawned workers named `{name}-{i}`. On Apple targets the width is capped
+    /// at the performance cores and workers ask for them (see [`pool_width`]
+    /// and [`prefer_performance_cores`]). Fails where threads cannot be spawned.
     pub fn new(threads: usize, name: &str) -> std::io::Result<SpinPool> {
-        let threads = threads.max(1);
+        let threads = pool_width(threads);
         let shared = Arc::new(Shared {
             state: AtomicU64::new(CLOSED),
             task: Mutex::new(None),
@@ -167,6 +217,7 @@ impl SpinPool {
             let shared = pool.shared.clone();
             let handle =
                 std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
+                    prefer_performance_cores();
                     shared.worker();
                 })?;
             pool.handles.push(handle);
