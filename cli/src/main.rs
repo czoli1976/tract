@@ -240,6 +240,8 @@ fn main() -> TractResult<()> {
         .arg(arg!(--"spin-pool" "With --threads, run on a spin pool whose calling thread takes part, instead of rayon"))
         .arg(arg!(--"gcd-pool" "With --threads, on Apple targets, run parallel regions on Grand Central Dispatch instead of rayon"))
         .arg(arg!(--"threading-threshold" [ELEMENTS] "Element-count below which row-parallel ops (softmax, norm, elementwise) run inline. 0 always threads"))
+        .arg(arg!(--"threading-panel-threshold" [PANELS] "Panel count below which a matmul runs on the calling thread, unless its multiply-accumulate count reaches --threading-mac-threshold"))
+        .arg(arg!(--"threading-mac-threshold" [MACS] "Multiply-accumulate count from which a matmul below the panel threshold still runs across threads"))
 
         .arg(arg!(-O --optimize "Optimize before running"))
         .arg(arg!(--"assert-maximal-mm-quality-cost" [MAX] "Maximum value for quality category (0=assembly, 4=dreadful rust code)"))
@@ -1129,6 +1131,14 @@ fn handle(matches: clap::ArgMatches, probe: Option<&Probe>) -> TractResult<()> {
     #[cfg(feature = "multithread-mm")]
     if let Some(threshold) = matches.get_one::<String>("threading-threshold") {
         multithread::set_threading_element_threshold(threshold.parse()?);
+    }
+    #[cfg(feature = "multithread-mm")]
+    if let Some(panels) = matches.get_one::<String>("threading-panel-threshold") {
+        multithread::set_threading_panel_threshold(panels.parse()?);
+    }
+    #[cfg(feature = "multithread-mm")]
+    if let Some(macs) = matches.get_one::<String>("threading-mac-threshold") {
+        multithread::set_threading_mac_threshold(macs.parse()?);
     }
 
     match matches.subcommand() {
