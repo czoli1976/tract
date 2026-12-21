@@ -31,6 +31,13 @@ tract_data::declare_knob!(
     "Microseconds an idle spin-pool worker keeps polling for the next parallel region before parking. 0 parks at once. Unset picks a spin from the pool's width."
 );
 
+tract_data::declare_knob!(
+    global TRACT_SPIN_POOL_GAP_US,
+    Option<usize>,
+    None,
+    "On Apple targets, for pools of up to two threads, spin for twice this many microseconds when the recent gaps between regions are shorter than it, and park at once otherwise. Unset parks at once."
+);
+
 const COUNT_MASK: u64 = 0xFFFF;
 const CLOSED: u64 = 1 << 16;
 const EPOCH_SHIFT: u32 = 17;
@@ -52,7 +59,7 @@ struct Shared {
     wake: Condvar,
     shutdown: AtomicBool,
     panic: Mutex<Option<Box<dyn Any + Send>>>,
-    spin: Duration,
+    spin_ns: AtomicU64,
 }
 
 impl Shared {
@@ -106,7 +113,8 @@ impl Shared {
 
     fn idle(&self, seen: u64) {
         let start = Instant::now();
-        while start.elapsed() < self.spin {
+        let spin = Duration::from_nanos(self.spin_ns.load(Ordering::Relaxed));
+        while start.elapsed() < spin {
             for _ in 0..64 {
                 if self.fresh(seen) || self.shutdown.load(Ordering::Relaxed) {
                     return;
@@ -145,11 +153,41 @@ fn default_spin(threads: usize) -> Duration {
     }
 }
 
+/// The caller's moving mean of the serial gaps between regions, from which a
+/// pool under [`TRACT_SPIN_POOL_GAP_US`] sets its spin: twice the limit while
+/// the mean stays under it, so back-to-back regions find the workers awake, and
+/// none otherwise.
+struct Gaps {
+    limit: Option<Duration>,
+    last_close: Option<Instant>,
+    mean_ns: u64,
+    regions: usize,
+}
+
+impl Gaps {
+    const MAX_GAP_NS: u64 = 1_000_000;
+
+    /// Records a region opening at `now`; returns the spin to use when the
+    /// gap policy applies.
+    fn on_open(&mut self, now: Instant) -> Option<Duration> {
+        let limit = self.limit?;
+        let last = self.last_close?;
+        let gap = (now.saturating_duration_since(last).as_nanos() as u64).min(Self::MAX_GAP_NS);
+        self.mean_ns = self.mean_ns - self.mean_ns / 8 + gap / 8;
+        self.regions += 1;
+        if self.regions % 4096 == 0 {
+            log::debug!("spin pool: mean gap {} ns", self.mean_ns);
+        }
+        Some(if self.mean_ns < limit.as_nanos() as u64 { 2 * limit } else { Duration::ZERO })
+    }
+}
+
 /// A fixed-size fork-join pool whose calling thread takes part in each region.
 /// See the module documentation for the scheduling contract.
 pub struct SpinPool {
     shared: Arc<Shared>,
-    submit: Mutex<()>,
+    /// Serialises regions; holds the caller's record of the gaps between them.
+    submit: Mutex<Gaps>,
     threads: usize,
     handles: Vec<JoinHandle<()>>,
 }
@@ -175,11 +213,17 @@ impl SpinPool {
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
             panic: Mutex::new(None),
-            spin: TRACT_SPIN_POOL_SPIN_US
-                .get()
-                .map_or_else(|| default_spin(threads), |us| Duration::from_micros(us as u64)),
+            spin_ns: AtomicU64::new(0),
         });
-        let mut pool = SpinPool { shared, submit: Mutex::new(()), threads, handles: vec![] };
+        let fixed = TRACT_SPIN_POOL_SPIN_US.get().map(|us| Duration::from_micros(us as u64));
+        let gap_limit = TRACT_SPIN_POOL_GAP_US
+            .get()
+            .filter(|_| fixed.is_none() && cfg!(target_vendor = "apple") && threads <= 2)
+            .map(|us| Duration::from_micros(us as u64));
+        let spin = fixed.unwrap_or_else(|| default_spin(threads));
+        shared.spin_ns.store(spin.as_nanos() as u64, Ordering::Relaxed);
+        let gaps = Gaps { limit: gap_limit, last_close: None, mean_ns: 0, regions: 0 };
+        let mut pool = SpinPool { shared, submit: Mutex::new(gaps), threads, handles: vec![] };
         for i in 1..threads {
             let shared = pool.shared.clone();
             let handle =
@@ -218,11 +262,14 @@ impl SpinPool {
         let busy = IN_REGION.get();
         let guard =
             if n <= 1 || self.threads <= 1 || busy { None } else { self.submit.try_lock().ok() };
-        let Some(_guard) = guard else {
+        let Some(mut gaps) = guard else {
             (0..n).for_each(task);
             return;
         };
         let shared = &*self.shared;
+        if let Some(spin) = gaps.on_open(Instant::now()) {
+            shared.spin_ns.store(spin.as_nanos() as u64, Ordering::Relaxed);
+        }
         // SAFETY: the reference is published to workers only between the open
         // and the close below, and `run_infallible` does not return (nor unwind)
         // before every worker that attached in that window has detached, after
@@ -246,6 +293,7 @@ impl SpinPool {
             std::hint::spin_loop();
         }
         *shared.task.lock().unwrap() = None;
+        gaps.last_close = Some(Instant::now());
         if let Err(payload) = mine {
             resume_unwind(payload);
         }
@@ -285,6 +333,26 @@ impl Drop for SpinPool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn gaps_spin_only_while_regions_come_back_to_back() {
+        let limit = Duration::from_micros(5);
+        let mut gaps = Gaps { limit: Some(limit), last_close: None, mean_ns: 0, regions: 0 };
+        let mut now = Instant::now();
+        let mut spin = None;
+        for gap_us in [1; 64] {
+            gaps.last_close = Some(now);
+            now += Duration::from_micros(gap_us);
+            spin = gaps.on_open(now);
+        }
+        assert_eq!(spin, Some(2 * limit));
+        for gap_us in [50; 64] {
+            gaps.last_close = Some(now);
+            now += Duration::from_micros(gap_us);
+            spin = gaps.on_open(now);
+        }
+        assert_eq!(spin, Some(Duration::ZERO));
+    }
 
     #[test]
     fn every_task_runs_once() {
