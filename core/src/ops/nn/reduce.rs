@@ -12,7 +12,6 @@ use std::iter::Sum;
 use std::mem::transmute;
 use tract_data::internal::ClampCast;
 use tract_data::itertools::Itertools;
-use tract_linalg::half_slice::f16_to_f32;
 use tract_linalg::multithread::par_chunks_mut;
 use tract_linalg::routines::Func;
 use tract_ndarray::prelude::*;
@@ -369,11 +368,12 @@ impl Reducer {
     }
 }
 
-/// How many elements [`mean_f16_rows`] widens at a time.
+/// Elements widened at a time on targets without a vector f16 row sum.
 const MEAN_F16_BLOCK: usize = 1024;
 
-/// Mean of an f16 tensor over the axes from `leading` on, which must not be empty. Widens to f32
-/// a block at a time, so that no f32 copy of the input is made.
+/// Mean of an f16 tensor over the axes from `leading` on, which must not be empty. Rows are
+/// summed in f32 without making an f32 copy of the whole input: on aarch64 straight from the
+/// f16 elements, elsewhere by widening a block at a time into the host `ReduceSum` kernel.
 fn mean_f16_rows(input: &Tensor, leading: usize) -> TractResult<Tensor> {
     let mut shape: TVec<usize> = input.shape().into();
     let row_len = shape[leading..].iter().product::<usize>();
@@ -381,20 +381,28 @@ fn mean_f16_rows(input: &Tensor, leading: usize) -> TractResult<Tensor> {
     let mut output = Tensor::zero::<f16>(&shape)?;
     let plain = input.try_as_plain_ram()?;
     let src = plain.as_slice::<f16>()?;
+    #[cfg(not(target_arch = "aarch64"))]
     let sum = Func::ReduceSum.reduce_f32()?;
     par_chunks_mut(
         output.try_as_plain_ram_mut()?.as_slice_mut::<f16>()?,
         1,
         src.len(),
         |first_row, means| {
+            #[cfg(not(target_arch = "aarch64"))]
             let mut wide = [0f32; MEAN_F16_BLOCK];
             for (mean, row) in means.iter_mut().zip(src[first_row * row_len..].chunks(row_len)) {
-                let mut total = 0f32;
-                for block in row.chunks(MEAN_F16_BLOCK) {
-                    let wide = &mut wide[..block.len()];
-                    f16_to_f32(block, wide);
-                    total += sum.run(wide)?;
-                }
+                #[cfg(target_arch = "aarch64")]
+                let total = tract_linalg::half_slice::f16_sum_f32(row);
+                #[cfg(not(target_arch = "aarch64"))]
+                let total = {
+                    let mut total = 0f32;
+                    for block in row.chunks(MEAN_F16_BLOCK) {
+                        let wide = &mut wide[..block.len()];
+                        tract_linalg::half_slice::f16_to_f32(block, wide);
+                        total += sum.run(wide)?;
+                    }
+                    total
+                };
                 *mean = f16::from_f32(total / row_len as f32);
             }
             Ok(())

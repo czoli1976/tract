@@ -4,18 +4,22 @@ use tract_onnx::pb::*;
 
 mod attention;
 mod celu;
+mod conv_transpose;
 mod convolution;
 mod global_lp_pool;
 mod selu;
+mod slice;
 mod swish;
 
 pub fn suite() -> TestSuite {
     TestSuite::default()
         .with("attention", attention::suite())
+        .with("conv_transpose", conv_transpose::suite())
         .with("convolution", convolution::suite())
         .with("global_lp_pool", global_lp_pool::suite())
         .with("celu", celu::suite())
         .with("selu", selu::suite())
+        .with("slice", slice::suite())
         .with("swish", swish::suite())
 }
 

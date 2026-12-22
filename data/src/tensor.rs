@@ -274,10 +274,119 @@ fn transpose_tile(
     }
 }
 
+/// [`transpose_cells`] when one of the two extents is small: the long extent is walked in
+/// order on one side and strided by the short one on the other.
+fn transpose_narrow_cells<const N: usize>(src: &[u8], dst: &mut [u8], a: usize, mid: usize) {
+    let (src, _) = src.as_chunks::<N>();
+    let (dst, _) = dst.as_chunks_mut::<N>();
+    // Two-byte cells (f16, bf16, u16, i16) with an extent of 2 or 4 are deinterleaved (or
+    // interleaved) eight cells at a time on arm64, where a plain stride-by-two copy runs at a
+    // fraction of the memory bandwidth. Tails and other extents keep the scalar walk below.
+    #[cfg(target_arch = "aarch64")]
+    if N == 2
+        && (src.as_ptr() as usize).is_multiple_of(2)
+        && (dst.as_ptr() as usize).is_multiple_of(2)
+    {
+        use std::arch::aarch64::*;
+        let s = src.as_ptr() as *const u16;
+        let d = dst.as_mut_ptr() as *mut u16;
+        if mid <= a && a >= 8 {
+            let mut x = 0;
+            unsafe {
+                if mid == 2 {
+                    while x + 8 <= a {
+                        let v = vld2q_u16(s.add(2 * x));
+                        vst1q_u16(d.add(x), v.0);
+                        vst1q_u16(d.add(a + x), v.1);
+                        x += 8;
+                    }
+                    for i in x..a {
+                        dst[i] = src[2 * i];
+                        dst[a + i] = src[2 * i + 1];
+                    }
+                    return;
+                }
+                if mid == 4 {
+                    while x + 8 <= a {
+                        let (v0, v1, v2, v3) = {
+                            let v = vld4q_u16(s.add(4 * x));
+                            (v.0, v.1, v.2, v.3)
+                        };
+                        vst1q_u16(d.add(x), v0);
+                        vst1q_u16(d.add(a + x), v1);
+                        vst1q_u16(d.add(2 * a + x), v2);
+                        vst1q_u16(d.add(3 * a + x), v3);
+                        x += 8;
+                    }
+                    for i in x..a {
+                        for m in 0..4 {
+                            dst[m * a + i] = src[4 * i + m];
+                        }
+                    }
+                    return;
+                }
+            }
+        } else if mid > a && mid >= 8 && (a == 2 || a == 4) {
+            let mut x = 0;
+            unsafe {
+                if a == 2 {
+                    while x + 8 <= mid {
+                        let v = uint16x8x2_t(vld1q_u16(s.add(x)), vld1q_u16(s.add(mid + x)));
+                        vst2q_u16(d.add(2 * x), v);
+                        x += 8;
+                    }
+                } else {
+                    while x + 8 <= mid {
+                        let v = uint16x8x4_t(
+                            vld1q_u16(s.add(x)),
+                            vld1q_u16(s.add(mid + x)),
+                            vld1q_u16(s.add(2 * mid + x)),
+                            vld1q_u16(s.add(3 * mid + x)),
+                        );
+                        vst4q_u16(d.add(4 * x), v);
+                        x += 8;
+                    }
+                }
+            }
+            for m in x..mid {
+                for i in 0..a {
+                    dst[m * a + i] = src[i * mid + m];
+                }
+            }
+            return;
+        }
+    }
+    if mid <= a {
+        for (m, row) in dst.chunks_exact_mut(a).enumerate() {
+            for (cell, s) in row.iter_mut().zip(src[m..].iter().step_by(mid)) {
+                *cell = *s;
+            }
+        }
+    } else {
+        for (i, row) in src.chunks_exact(mid).enumerate() {
+            for (cell, s) in dst[i..].iter_mut().step_by(a).zip(row) {
+                *cell = *s;
+            }
+        }
+    }
+}
+
 /// Transpose a `[a, mid]` matrix of `item`-byte cells into a `[mid, a]` matrix,
 /// visiting both in cache-sized tiles. `src` holds `a * mid` cells and `dst`
 /// `mid * a` cells, both densely packed.
 fn transpose_cells(src: &[u8], dst: &mut [u8], a: usize, mid: usize, item: usize) {
+    if a == 0 || mid == 0 {
+        return;
+    }
+    if a.min(mid) <= 8 {
+        match item {
+            1 => return transpose_narrow_cells::<1>(src, dst, a, mid),
+            2 => return transpose_narrow_cells::<2>(src, dst, a, mid),
+            4 => return transpose_narrow_cells::<4>(src, dst, a, mid),
+            8 => return transpose_narrow_cells::<8>(src, dst, a, mid),
+            _ => {}
+        }
+    }
     let tile = (64 / item).max(16);
     let mut i0 = 0;
     while i0 < a {
@@ -2041,6 +2150,10 @@ impl Tensor {
                     };
                 }
 
+                // `$round` maps the scaled value and the destination zero point to the
+                // destination: quantized destinations round *before* adding the zero
+                // point, as QuantizeLinear (and `q8_to_q8` above) do. Rounding after
+                // the addition flips exact ties when the zero point is odd.
                 macro_rules! q_via_f32 {
                     ($source:ty, $dest:ty, $round:expr) => {
                         if <$source>::datum_type().unquantized() == self.datum_type().unquantized()
@@ -2051,8 +2164,8 @@ impl Tensor {
                                 .zip(result.as_slice_mut_unchecked::<$dest>().iter_mut())
                                 .for_each(|(&s, d)| {
                                     let s_float = (s as f32 - s_zp as f32) * s_scale as f32;
-                                    let d_float = s_float as f32 / d_scale as f32 + d_zp as f32;
-                                    *d = $round(d_float);
+                                    let d_scaled = s_float as f32 / d_scale as f32;
+                                    *d = $round(d_scaled, d_zp as f32);
                                 });
                             return Ok(Cow::Owned(result));
                         }
@@ -2096,24 +2209,28 @@ impl Tensor {
                     q8_to_q8!(u8);
                 }
 
-                q_via_f32!(f32, i8, |f| round_ties_to_even(f).clamp_cast());
-                q_via_f32!(f32, u8, |f| round_ties_to_even(f).clamp_cast());
-                q_via_f32!(f32, i32, |f| round_ties_to_even(f).clamp_cast());
-                q_via_f32!(i8, f32, |f| f);
-                q_via_f32!(u8, f32, |f| f);
-                q_via_f32!(i32, f32, |f| f);
+                q_via_f32!(f32, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                q_via_f32!(f32, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                q_via_f32!(f32, i32, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                q_via_f32!(i8, f32, |f: f32, zp: f32| f + zp);
+                q_via_f32!(u8, f32, |f: f32, zp: f32| f + zp);
+                q_via_f32!(i32, f32, |f: f32, zp: f32| f + zp);
 
                 if dst_dt.is_quantized() && self.datum_type().is_quantized() {
-                    q_via_f32!(u8, i8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i8, u8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i32, u8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i32, i8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(u8, i32, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i8, i32, |f| round_ties_to_even(f).clamp_cast());
+                    q_via_f32!(u8, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                    q_via_f32!(i8, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                    q_via_f32!(i32, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
+                    q_via_f32!(i32, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
+                    q_via_f32!(u8, i32, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
+                    q_via_f32!(i8, i32, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
 
                     // ensure cast to different scale offset work
-                    q_via_f32!(i8, i8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(u8, u8, |f| round_ties_to_even(f).clamp_cast());
+                    q_via_f32!(i8, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                    q_via_f32!(u8, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
                 }
 
                 q_n!(i8, i32);
@@ -2660,6 +2777,41 @@ mod tests {
     use proptest::collection::vec;
     use proptest::prelude::*;
 
+    fn qu8(zero_point: i32, scale: f32) -> DatumType {
+        DatumType::QU8(QParams::ZpScale { zero_point, scale })
+    }
+
+    fn qi8(zero_point: i32, scale: f32) -> DatumType {
+        DatumType::QI8(QParams::ZpScale { zero_point, scale })
+    }
+
+    // Quantizing casts round the scaled value before adding the zero point, as
+    // QuantizeLinear does: with an odd zero point, rounding after the addition
+    // flips exact ties.
+    #[test]
+    fn cast_f32_to_quantized_rounds_before_zero_point() {
+        let x = tensor1(&[0.5f32, 1.5, 2.5, -0.5, -1.5, 0.25, 300.0]);
+        let u = x.cast_to_dt(qu8(3, 1.0)).unwrap();
+        assert_eq!(
+            u.try_as_plain_ram().unwrap().as_slice::<u8>().unwrap(),
+            &[3u8, 5, 5, 3, 1, 3, 255]
+        );
+        let i = x.cast_to_dt(qi8(-1, 1.0)).unwrap();
+        assert_eq!(
+            i.try_as_plain_ram().unwrap().as_slice::<i8>().unwrap(),
+            &[-1i8, 1, 1, -1, -3, -1, 127]
+        );
+    }
+
+    #[test]
+    fn cast_quantized_to_quantized_rounds_before_zero_point() {
+        let x = tensor1(&[1u8, 3, 5]).cast_to_dt(qu8(0, 1.0)).unwrap().into_owned();
+        assert_eq!(x.datum_type(), qu8(0, 1.0));
+        assert_eq!(x.try_as_plain_ram().unwrap().as_slice::<u8>().unwrap(), &[1u8, 3, 5]);
+        let y = x.cast_to_dt(qi8(-1, 2.0)).unwrap();
+        assert_eq!(y.try_as_plain_ram().unwrap().as_slice::<i8>().unwrap(), &[-1i8, 1, 1]);
+    }
+
     // Regression for sonos/tract#2390: from_raw must reject a content length that
     // does not match the declared shape rather than panicking in copy_from_slice.
     #[test]
@@ -2799,6 +2951,11 @@ mod tests {
             vec![1030usize, 17],
             vec![1024, 5],
             vec![4096, 3],
+            vec![0, 3],
+            vec![3, 0],
+            vec![0, 0, 2],
+            vec![2, 4001, 2],
+            vec![1, 2, 4001],
             vec![2048, 64],
             vec![3, 1024, 7],
             vec![2, 70, 33],
@@ -3567,5 +3724,57 @@ mod tests {
         assert_eq!(col.shape(), &[2, 2]);
         assert_eq!(col.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap(), &[2f32, 3., 5., 6.]);
         assert_eq!(LateStorage::count(&t), 1);
+    }
+
+    fn move_axis_matches_ndarray_for<T: Datum + Copy + From<u8>>() {
+        for shape in [
+            tvec!(3usize, 17, 2, 19, 2),
+            tvec!(5usize, 13, 4),
+            tvec!(5usize, 2, 13),
+            tvec!(3usize, 2, 29),
+            tvec!(2usize, 29, 4),
+            tvec!(2usize, 29, 2),
+            tvec!(2usize, 3, 2),
+            tvec!(3usize, 5, 7),
+            tvec!(7usize, 9),
+            tvec!(4usize, 3, 8, 5),
+        ] {
+            let t = ramp::<T>(&shape, 1);
+            for from in 0..shape.len() {
+                for to in 0..shape.len() {
+                    let mut perm: Vec<usize> = (0..shape.len()).collect();
+                    perm.remove(from);
+                    perm.insert(to, from);
+                    let want: Tensor = t
+                        .to_plain_array_view::<T>()
+                        .unwrap()
+                        .permuted_axes(perm)
+                        .to_owned()
+                        .into_tensor();
+                    let got = t.clone().move_axis(from, to).unwrap();
+                    assert_eq!(got, want, "shape {shape:?} from {from} to {to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_u16() {
+        move_axis_matches_ndarray_for::<u16>();
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_f16() {
+        move_axis_matches_ndarray_for::<f16>();
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_f32() {
+        move_axis_matches_ndarray_for::<f32>();
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_u8() {
+        move_axis_matches_ndarray_for::<u8>();
     }
 }
