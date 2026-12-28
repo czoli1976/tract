@@ -72,7 +72,9 @@ fn header_shape(header: &Header) -> TractResult<TVec<usize>> {
     if header.item_type == 5 {
         let expected_bit_size = len.checked_mul(header.bits_per_item as usize);
         let real_bit_size = header.data_size_bytes as usize * 8;
-        if expected_bit_size.is_none_or(|e| !(real_bit_size - 8 <= e && e <= real_bit_size)) {
+        if expected_bit_size
+            .is_none_or(|e| !(real_bit_size.saturating_sub(8) <= e && e <= real_bit_size))
+        {
             bail!(
                 "Shape and len mismatch: shape:{:?}, bits_per_item:{}, bytes:{} ",
                 shape,
@@ -167,13 +169,15 @@ fn header_dt(header: &Header) -> TractResult<Option<DatumType>> {
 
 /// The datum type and shape of a tensor file from its 128-byte header, when the payload after
 /// the header is the tensor's bytes as they lie in memory, so it can be read in place. None for
-/// the payloads that need decoding: bit-packed bools, strings, block-quantized weights.
+/// the payloads that need decoding: bools (any non-zero byte is true), strings, block-quantized
+/// weights.
 pub fn plain_payload_layout(header: &[u8; 128]) -> TractResult<Option<(DatumType, TVec<usize>)>> {
     let header = Header::read(&mut &header[..])?;
     let shape = header_shape(&header)?;
     let Some(dt) = header_dt(&header)? else { return Ok(None) };
     let len = shape.iter().product::<usize>();
     let in_place = dt.is_copy()
+        && dt != DatumType::Bool
         && dt.size_of() * 8 == header.bits_per_item as usize
         && len * dt.size_of() == header.data_size_bytes as usize;
     Ok(in_place.then_some((dt, shape)))
@@ -202,7 +206,7 @@ impl WeightSource for DatPayloadSource {
     fn load(&self, name: &str, dt: DatumType, shape: &[usize]) -> TractResult<Tensor> {
         let mut tensor = Tensor::zero_dt(dt, shape)?;
         self.open()?
-            .read_exact(tensor.as_bytes_mut())
+            .read_exact(tensor.as_bytes_mut()?)
             .with_context(|| format!("Reading {name:?} from {:?}", self.path))?;
         Ok(tensor)
     }
@@ -237,7 +241,9 @@ pub fn read_tensor(mut reader: impl Read) -> TractResult<Tensor> {
         return read_block_quant_value(&mut reader, &header);
     };
     if dt.is_copy() {
-        let mut tensor = unsafe { Tensor::uninitialized_dt(dt, &shape)? };
+        // `Read::read` may inspect the buffer before writing it, so the bytes
+        // handed to `read_exact` have to be initialized.
+        let mut tensor = Tensor::zero_dt(dt, &shape)?;
         let mut plain = tensor.try_as_plain_ram_mut()?;
         if dt == DatumType::Bool && header.bits_per_item == 1 {
             let buf = plain.as_slice_mut::<bool>()?;
@@ -250,8 +256,14 @@ pub fn read_tensor(mut reader: impl Read) -> TractResult<Tensor> {
                 }
                 *value = ((current_byte >> (7 - bit_ix)) & 0x1) != 0;
             }
+        } else if dt == DatumType::Bool {
+            let mut bytes = vec![0u8; plain.len()];
+            reader.read_exact(&mut bytes)?;
+            for (value, byte) in plain.as_slice_mut::<bool>()?.iter_mut().zip(bytes) {
+                *value = byte != 0;
+            }
         } else {
-            reader.read_exact(plain.as_bytes_mut())?;
+            reader.read_exact(plain.as_bytes_mut()?)?;
         }
         Ok(tensor)
     } else if dt == DatumType::String {
@@ -390,6 +402,7 @@ fn read_block_quant_value(r: &mut impl Read, header: &Header) -> TractResult<Ten
     };
     ensure!(expected_len == header.data_size_bytes as usize);
     let mut blob = unsafe { Blob::new_for_size_and_align(expected_len, 128) };
+    blob.as_bytes_mut().fill(0);
     r.read_exact(&mut blob)?;
     if header.item_type == 0x2040 {
         tract_to_gguf_q4_0_packing(&mut blob)?;
@@ -452,6 +465,65 @@ mod test {
     #[test]
     fn header_is_128_bytes() {
         assert_eq!(std::mem::size_of::<Header>(), 128);
+    }
+
+    /// `Read` is allowed to look at the destination before filling it.
+    struct PeekRead<'a> {
+        inner: &'a [u8],
+    }
+
+    impl Read for PeekRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !buf.is_empty() {
+                std::hint::black_box((buf[0], buf[buf.len() - 1]));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn read_tensor_accepts_a_reader_that_peeks() -> TractResult<()> {
+        let t = tensor1(&[1.0f32, 2.0]);
+        let mut buffer = Vec::<u8>::new();
+        write_tensor(&mut buffer, &t)?;
+        let back = read_tensor(PeekRead { inner: &buffer })?;
+        assert_eq!(t, back);
+        Ok(())
+    }
+
+    #[test]
+    fn eight_bit_bools_read_as_zero_or_one() -> TractResult<()> {
+        let mut buffer = Vec::<u8>::new();
+        write_tensor(&mut buffer, &tensor1(&[false, true, true]))?;
+        buffer[129] = 2;
+        buffer[130] = 0xff;
+        let header: &[u8; 128] = buffer[..128].try_into()?;
+        assert!(plain_payload_layout(header)?.is_none());
+        let back = read_tensor(buffer.as_slice())?;
+        assert_eq!(back.try_as_plain_ram()?.as_bytes(), &[0, 1, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn read_block_quant_accepts_a_reader_that_peeks() -> TractResult<()> {
+        // Q8_0, shape [1, 32]: 34 payload bytes. Built by hand so the test does
+        // not go through the quantizer.
+        let mut buffer = vec![0u8; 128 + 34];
+        buffer[0..4].copy_from_slice(&[0x4e, 0xef, 1, 0]);
+        buffer[4..8].copy_from_slice(&34u32.to_le_bytes());
+        buffer[8] = 2;
+        buffer[12..16].copy_from_slice(&1u32.to_le_bytes());
+        buffer[16..20].copy_from_slice(&32u32.to_le_bytes());
+        buffer[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        buffer[48..50].copy_from_slice(&0x3080u16.to_le_bytes());
+        buffer[50..52].copy_from_slice(&TRACT_ITEM_TYPE_VENDOR.to_le_bytes());
+        buffer[128..].fill(0x5a);
+        let back = read_tensor(PeekRead { inner: &buffer })?;
+        let read = back.try_storage_as::<BlockQuantStorage>()?;
+        assert!(read.format().dyn_eq(&Q8_0));
+        assert_eq!(back.shape(), &[1, 32]);
+        assert_eq!(read.value().as_bytes(), &buffer[128..]);
+        Ok(())
     }
 
     fn block_quant_round_trip(format: Box<dyn BlockQuant>) -> TractResult<()> {

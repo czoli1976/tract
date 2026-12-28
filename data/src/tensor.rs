@@ -274,10 +274,121 @@ fn transpose_tile(
     }
 }
 
+/// [`transpose_cells`] when one of the two extents is small: the long extent is walked in
+/// order on one side and strided by the short one on the other.
+fn transpose_narrow_cells<const N: usize>(src: &[u8], dst: &mut [u8], a: usize, mid: usize) {
+    let (src, _) = src.as_chunks::<N>();
+    let (dst, _) = dst.as_chunks_mut::<N>();
+    // Two-byte cells (f16, bf16, u16, i16) with an extent of 2 or 4 are deinterleaved (or
+    // interleaved) eight cells at a time on arm64, where a plain stride-by-two copy runs at a
+    // fraction of the memory bandwidth. Tails and other extents keep the scalar walk below.
+    #[cfg(target_arch = "aarch64")]
+    if N == 2
+        && (src.as_ptr() as usize).is_multiple_of(2)
+        && (dst.as_ptr() as usize).is_multiple_of(2)
+    {
+        use std::arch::aarch64::*;
+        let s = src.as_ptr() as *const u16;
+        let d = dst.as_mut_ptr() as *mut u16;
+        if mid <= a && a >= 8 {
+            let mut x = 0;
+            unsafe {
+                if mid == 2 {
+                    while x + 8 <= a {
+                        let v = vld2q_u16(s.add(2 * x));
+                        vst1q_u16(d.add(x), v.0);
+                        vst1q_u16(d.add(a + x), v.1);
+                        x += 8;
+                    }
+                    for i in x..a {
+                        dst[i] = src[2 * i];
+                        dst[a + i] = src[2 * i + 1];
+                    }
+                    return;
+                }
+                if mid == 4 {
+                    while x + 8 <= a {
+                        let (v0, v1, v2, v3) = {
+                            let v = vld4q_u16(s.add(4 * x));
+                            (v.0, v.1, v.2, v.3)
+                        };
+                        vst1q_u16(d.add(x), v0);
+                        vst1q_u16(d.add(a + x), v1);
+                        vst1q_u16(d.add(2 * a + x), v2);
+                        vst1q_u16(d.add(3 * a + x), v3);
+                        x += 8;
+                    }
+                    for i in x..a {
+                        for m in 0..4 {
+                            dst[m * a + i] = src[4 * i + m];
+                        }
+                    }
+                    return;
+                }
+            }
+        } else if mid > a && mid >= 8 && (a == 2 || a == 4) {
+            let mut x = 0;
+            unsafe {
+                if a == 2 {
+                    while x + 8 <= mid {
+                        let v = uint16x8x2_t(vld1q_u16(s.add(x)), vld1q_u16(s.add(mid + x)));
+                        vst2q_u16(d.add(2 * x), v);
+                        x += 8;
+                    }
+                } else {
+                    while x + 8 <= mid {
+                        let v = uint16x8x4_t(
+                            vld1q_u16(s.add(x)),
+                            vld1q_u16(s.add(mid + x)),
+                            vld1q_u16(s.add(2 * mid + x)),
+                            vld1q_u16(s.add(3 * mid + x)),
+                        );
+                        vst4q_u16(d.add(4 * x), v);
+                        x += 8;
+                    }
+                }
+            }
+            for m in x..mid {
+                for i in 0..a {
+                    dst[m * a + i] = src[i * mid + m];
+                }
+            }
+            return;
+        }
+    }
+    if mid <= a {
+        for (m, row) in dst.chunks_exact_mut(a).enumerate() {
+            for (cell, s) in row.iter_mut().zip(src[m..].iter().step_by(mid)) {
+                *cell = *s;
+            }
+        }
+    } else {
+        for (i, row) in src.chunks_exact(mid).enumerate() {
+            for (cell, s) in dst[i..].iter_mut().step_by(a).zip(row) {
+                *cell = *s;
+            }
+        }
+    }
+}
+
 /// Transpose a `[a, mid]` matrix of `item`-byte cells into a `[mid, a]` matrix,
 /// visiting both in cache-sized tiles. `src` holds `a * mid` cells and `dst`
 /// `mid * a` cells, both densely packed.
 fn transpose_cells(src: &[u8], dst: &mut [u8], a: usize, mid: usize, item: usize) {
+    if a == 0 || mid == 0 {
+        return;
+    }
+    let neon =
+        cfg!(target_arch = "aarch64") && item == 2 && (a == 2 || a == 4 || mid == 2 || mid == 4);
+    if a.min(mid) <= 8 && (neon || a * mid * item <= 64 * 1024) {
+        match item {
+            1 => return transpose_narrow_cells::<1>(src, dst, a, mid),
+            2 => return transpose_narrow_cells::<2>(src, dst, a, mid),
+            4 => return transpose_narrow_cells::<4>(src, dst, a, mid),
+            8 => return transpose_narrow_cells::<8>(src, dst, a, mid),
+            _ => {}
+        }
+    }
     let tile = (64 / item).max(16);
     let mut i0 = 0;
     while i0 < a {
@@ -394,11 +505,22 @@ impl Tensor {
         self.storage_as::<T>().context("Unexpected tensor storage type")
     }
 
-    pub fn storage_as_mut<T: TensorStorage>(&mut self) -> Option<&mut T> {
+    /// The storage, as its concrete type `T`, if it is one.
+    ///
+    /// # Safety
+    /// Any plain bytes the storage exposes must keep holding `len()` valid values of this
+    /// tensor's datum type, aligned for it: do not replace, shrink or rewrite them otherwise.
+    pub unsafe fn storage_as_mut<T: TensorStorage>(&mut self) -> Option<&mut T> {
         self.storage.as_storage_mut().downcast_mut::<T>()
     }
 
-    pub fn from_storage(
+    /// Wrap a storage as a tensor of datum type `dt` and shape `shape`.
+    ///
+    /// # Safety
+    /// Whenever `storage` exposes plain bytes (`as_plain_ram`, `as_plain_ram_mut`,
+    /// `materialize_plain_ram`, `into_plain_ram`), they must hold the product of `shape` valid
+    /// values of `dt`, aligned for `dt`.
+    pub unsafe fn from_storage(
         dt: DatumType,
         shape: &[usize],
         storage: impl TensorStorage + 'static,
@@ -442,8 +564,12 @@ impl Tensor {
 
     /// Mutable plain storage this tensor already holds in ram, if any. Never
     /// materializes.
+    ///
+    /// # Safety
+    /// The storage must keep holding `len()` valid values of this tensor's datum type, aligned
+    /// for it: do not replace, shrink or rewrite it otherwise.
     #[inline]
-    pub fn as_plain_ram_storage_mut(&mut self) -> Option<&mut PlainStorage> {
+    pub unsafe fn as_plain_ram_storage_mut(&mut self) -> Option<&mut PlainStorage> {
         self.storage.as_plain_ram_mut()
     }
 
@@ -569,9 +695,8 @@ impl Tensor {
                 assert!(dt.is_copy());
                 if dt == DatumType::F32 {
                     tensor.fill_t(f32::NAN).unwrap();
-                } else {
-                    // safe, non copy types have been dealt with
-                    tensor.as_bytes_mut().iter_mut().for_each(|x| *x = (-1i8) as u8);
+                } else if let Ok(bytes) = tensor.as_bytes_mut() {
+                    bytes.iter_mut().for_each(|x| *x = (-1i8) as u8);
                 }
             }
         }
@@ -833,7 +958,8 @@ impl Tensor {
             expected
         );
         let mut tensor = unsafe { Tensor::uninitialized_aligned_dt(dt, shape, align) }?;
-        tensor.as_bytes_mut().copy_from_slice(content);
+        // SAFETY: the caller vouches that `content` holds valid `dt` values.
+        unsafe { tensor.as_bytes_mut_unchecked() }.copy_from_slice(content);
         Ok(tensor)
     }
 
@@ -952,7 +1078,8 @@ impl Tensor {
         let mut output = Tensor::zero_dt(self.dt, &new_shape)?;
         move_axis_blocks(
             self.as_bytes(),
-            output.as_bytes_mut(),
+            // SAFETY: moves whole items of a copy type between tensors of that type.
+            unsafe { output.as_bytes_mut_unchecked() },
             outer,
             p,
             q,
@@ -1021,8 +1148,9 @@ impl Tensor {
     }
 
     pub fn insert_axis(&mut self, axis: usize) -> TractResult<()> {
+        let stride = self.strides.get(axis).map_or(1, |s| s * self.shape[axis] as isize);
         self.shape.insert(axis, 1);
-        self.strides.insert(axis, self.strides.get(axis).copied().unwrap_or(1));
+        self.strides.insert(axis, stride);
         Ok(())
     }
 
@@ -1117,7 +1245,8 @@ impl Tensor {
             return Ok(output);
         }
         let source = self.as_bytes();
-        let dst = output.as_bytes_mut();
+        // SAFETY: copies whole items of a copy type between tensors of that type.
+        let dst = unsafe { output.as_bytes_mut_unchecked() };
         // When the innermost source axes broadcast, `run` collapses to a single element and
         // the block walk below copies `dt_size` bytes per output element -- measured at ~15
         // cycles each, which is 6.2 ms for a 6.5 MB `1x16x1x1` -> `1x16x320x320` bias
@@ -1209,7 +1338,7 @@ impl Tensor {
 
             let outer_len = shape[0..axis].iter().product::<usize>();
             let repeat_bytes_len = inner_len * self.as_bytes().len();
-            let bytes = output.as_bytes_mut();
+            let bytes = output.as_bytes_mut_unchecked();
             for ix in 1..outer_len {
                 bytes.copy_within(0..repeat_bytes_len, ix * repeat_bytes_len);
             }
@@ -1439,7 +1568,8 @@ impl Tensor {
         let runs: usize = self.shape[prefix.len()..axis].iter().product();
         let start = self.prefix_offset(prefix) + range.start * post;
         let value = &value.as_bytes()[..dt_size];
-        let data = self.as_bytes_mut();
+        // SAFETY: writes copies of `value`, an item of this copy type.
+        let data = unsafe { self.as_bytes_mut_unchecked() };
         for run in 0..runs {
             let run = &mut data[start + run * block..start + run * block + len];
             run[..dt_size].copy_from_slice(value);
@@ -1792,7 +1922,21 @@ impl Tensor {
         self.plain_ram_storage().as_bytes()
     }
 
-    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+    /// The bytes of the tensor, to write raw values into.
+    ///
+    /// Refused for datum types where some byte patterns are not a valid value (bool, and every
+    /// non-copy type): use typed access for those.
+    pub fn as_bytes_mut(&mut self) -> TractResult<&mut [u8]> {
+        ensure!(self.dt.is_any_bit_pattern(), "Raw byte access to a {:?} tensor", self.dt);
+        Ok(unsafe { self.as_bytes_mut_unchecked() })
+    }
+
+    /// The bytes of the tensor, to write raw values into, whatever its datum type.
+    ///
+    /// # Safety
+    /// Every item must hold a valid value of the tensor's datum type when the borrow ends, as
+    /// bytes copied from values of that type, or zeroes for a copy type.
+    pub unsafe fn as_bytes_mut_unchecked(&mut self) -> &mut [u8] {
         self.plain_ram_storage_mut().as_bytes_mut()
     }
 
@@ -2041,6 +2185,10 @@ impl Tensor {
                     };
                 }
 
+                // `$round` maps the scaled value and the destination zero point to the
+                // destination: quantized destinations round *before* adding the zero
+                // point, as QuantizeLinear (and `q8_to_q8` above) do. Rounding after
+                // the addition flips exact ties when the zero point is odd.
                 macro_rules! q_via_f32 {
                     ($source:ty, $dest:ty, $round:expr) => {
                         if <$source>::datum_type().unquantized() == self.datum_type().unquantized()
@@ -2051,8 +2199,8 @@ impl Tensor {
                                 .zip(result.as_slice_mut_unchecked::<$dest>().iter_mut())
                                 .for_each(|(&s, d)| {
                                     let s_float = (s as f32 - s_zp as f32) * s_scale as f32;
-                                    let d_float = s_float as f32 / d_scale as f32 + d_zp as f32;
-                                    *d = $round(d_float);
+                                    let d_scaled = s_float as f32 / d_scale as f32;
+                                    *d = $round(d_scaled, d_zp as f32);
                                 });
                             return Ok(Cow::Owned(result));
                         }
@@ -2096,24 +2244,28 @@ impl Tensor {
                     q8_to_q8!(u8);
                 }
 
-                q_via_f32!(f32, i8, |f| round_ties_to_even(f).clamp_cast());
-                q_via_f32!(f32, u8, |f| round_ties_to_even(f).clamp_cast());
-                q_via_f32!(f32, i32, |f| round_ties_to_even(f).clamp_cast());
-                q_via_f32!(i8, f32, |f| f);
-                q_via_f32!(u8, f32, |f| f);
-                q_via_f32!(i32, f32, |f| f);
+                q_via_f32!(f32, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                q_via_f32!(f32, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                q_via_f32!(f32, i32, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                q_via_f32!(i8, f32, |f: f32, zp: f32| f + zp);
+                q_via_f32!(u8, f32, |f: f32, zp: f32| f + zp);
+                q_via_f32!(i32, f32, |f: f32, zp: f32| f + zp);
 
                 if dst_dt.is_quantized() && self.datum_type().is_quantized() {
-                    q_via_f32!(u8, i8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i8, u8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i32, u8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i32, i8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(u8, i32, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(i8, i32, |f| round_ties_to_even(f).clamp_cast());
+                    q_via_f32!(u8, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                    q_via_f32!(i8, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                    q_via_f32!(i32, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
+                    q_via_f32!(i32, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
+                    q_via_f32!(u8, i32, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
+                    q_via_f32!(i8, i32, |f: f32, zp: f32| (round_ties_to_even(f) + zp)
+                        .clamp_cast());
 
                     // ensure cast to different scale offset work
-                    q_via_f32!(i8, i8, |f| round_ties_to_even(f).clamp_cast());
-                    q_via_f32!(u8, u8, |f| round_ties_to_even(f).clamp_cast());
+                    q_via_f32!(i8, i8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
+                    q_via_f32!(u8, u8, |f: f32, zp: f32| (round_ties_to_even(f) + zp).clamp_cast());
                 }
 
                 q_n!(i8, i32);
@@ -2251,7 +2403,7 @@ impl Tensor {
             if self.len() > 0 {
                 if self.dt.is_copy() {
                     self.plain_ram_storage().as_ptr().copy_to_nonoverlapping(
-                        tensor.as_bytes_mut().as_mut_ptr(),
+                        tensor.as_bytes_mut_unchecked().as_mut_ptr(),
                         self.plain_ram_storage().layout().size(),
                     )
                 } else if self.dt == DatumType::String {
@@ -2432,7 +2584,7 @@ impl Tensor {
         if self.dt.is_copy() {
             unsafe {
                 let mut t = Self::uninitialized_dt(self.dt, &self.shape)?;
-                t.as_bytes_mut().copy_from_slice(self.as_bytes());
+                t.as_bytes_mut_unchecked().copy_from_slice(self.as_bytes());
                 Ok(t)
             }
         } else {
@@ -2660,6 +2812,61 @@ mod tests {
     use proptest::collection::vec;
     use proptest::prelude::*;
 
+    #[test]
+    fn raw_bytes_refused_where_some_bytes_are_invalid() -> TractResult<()> {
+        assert!(tensor1(&[true, false]).as_bytes_mut().is_err());
+        assert!(tensor1(&["a".to_string()]).as_bytes_mut().is_err());
+        assert!(tensor1(&[true]).try_as_plain_ram_mut()?.as_bytes_mut().is_err());
+        let mut t = tensor1(&[1f32, 2.]);
+        t.as_bytes_mut()?[..4].copy_from_slice(&3f32.to_ne_bytes());
+        assert_eq!(t, tensor1(&[3f32, 2.]));
+        Ok(())
+    }
+
+    fn qu8(zero_point: i32, scale: f32) -> DatumType {
+        DatumType::QU8(QParams::ZpScale { zero_point, scale })
+    }
+
+    fn qi8(zero_point: i32, scale: f32) -> DatumType {
+        DatumType::QI8(QParams::ZpScale { zero_point, scale })
+    }
+
+    #[test]
+    fn insert_axis_keeps_natural_strides() {
+        for axis in 0..=2 {
+            let mut t = Tensor::zero::<f32>(&[3, 5]).unwrap();
+            t.insert_axis(axis).unwrap();
+            assert_eq!(t.strides(), &*Tensor::natural_strides(t.shape()), "axis {axis}");
+        }
+    }
+
+    // Quantizing casts round the scaled value before adding the zero point, as
+    // QuantizeLinear does: with an odd zero point, rounding after the addition
+    // flips exact ties.
+    #[test]
+    fn cast_f32_to_quantized_rounds_before_zero_point() {
+        let x = tensor1(&[0.5f32, 1.5, 2.5, -0.5, -1.5, 0.25, 300.0]);
+        let u = x.cast_to_dt(qu8(3, 1.0)).unwrap();
+        assert_eq!(
+            u.try_as_plain_ram().unwrap().as_slice::<u8>().unwrap(),
+            &[3u8, 5, 5, 3, 1, 3, 255]
+        );
+        let i = x.cast_to_dt(qi8(-1, 1.0)).unwrap();
+        assert_eq!(
+            i.try_as_plain_ram().unwrap().as_slice::<i8>().unwrap(),
+            &[-1i8, 1, 1, -1, -3, -1, 127]
+        );
+    }
+
+    #[test]
+    fn cast_quantized_to_quantized_rounds_before_zero_point() {
+        let x = tensor1(&[1u8, 3, 5]).cast_to_dt(qu8(0, 1.0)).unwrap().into_owned();
+        assert_eq!(x.datum_type(), qu8(0, 1.0));
+        assert_eq!(x.try_as_plain_ram().unwrap().as_slice::<u8>().unwrap(), &[1u8, 3, 5]);
+        let y = x.cast_to_dt(qi8(-1, 2.0)).unwrap();
+        assert_eq!(y.try_as_plain_ram().unwrap().as_slice::<i8>().unwrap(), &[-1i8, 1, 1]);
+    }
+
     // Regression for sonos/tract#2390: from_raw must reject a content length that
     // does not match the declared shape rather than panicking in copy_from_slice.
     #[test]
@@ -2799,6 +3006,11 @@ mod tests {
             vec![1030usize, 17],
             vec![1024, 5],
             vec![4096, 3],
+            vec![0, 3],
+            vec![3, 0],
+            vec![0, 0, 2],
+            vec![2, 4001, 2],
+            vec![1, 2, 4001],
             vec![2048, 64],
             vec![3, 1024, 7],
             vec![2, 70, 33],
@@ -3454,7 +3666,7 @@ mod tests {
         fn as_plain_ram(&self) -> Option<&PlainStorage> {
             self.here.get()
         }
-        fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
+        unsafe fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
             None
         }
         fn into_plain_ram(self: Box<Self>) -> Option<PlainStorage> {
@@ -3495,17 +3707,21 @@ mod tests {
             let row = shape[1..].iter().product::<usize>() * dt.size_of();
             let mut sliced: TVec<usize> = shape.into();
             sliced[0] = end - start;
-            Ok(Some(Tensor::from_storage(
-                dt,
-                &sliced,
-                LateStorage::new(&self.elsewhere[start * row..end * row]),
-            )))
+            // SAFETY: whole rows of the bytes this storage stands for, as `dt`.
+            Ok(Some(unsafe {
+                Tensor::from_storage(
+                    dt,
+                    &sliced,
+                    LateStorage::new(&self.elsewhere[start * row..end * row]),
+                )
+            }))
         }
     }
 
     fn late_tensor(shape: &[usize], values: &[f32]) -> Tensor {
         let host = Tensor::from_shape(shape, values).unwrap();
-        Tensor::from_storage(f32::datum_type(), shape, LateStorage::new(host.as_bytes()))
+        // SAFETY: the bytes of an f32 tensor of this shape.
+        unsafe { Tensor::from_storage(f32::datum_type(), shape, LateStorage::new(host.as_bytes())) }
     }
 
     #[test]
@@ -3567,5 +3783,57 @@ mod tests {
         assert_eq!(col.shape(), &[2, 2]);
         assert_eq!(col.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap(), &[2f32, 3., 5., 6.]);
         assert_eq!(LateStorage::count(&t), 1);
+    }
+
+    fn move_axis_matches_ndarray_for<T: Datum + Copy + From<u8>>() {
+        for shape in [
+            tvec!(3usize, 17, 2, 19, 2),
+            tvec!(5usize, 13, 4),
+            tvec!(5usize, 2, 13),
+            tvec!(3usize, 2, 29),
+            tvec!(2usize, 29, 4),
+            tvec!(2usize, 29, 2),
+            tvec!(2usize, 3, 2),
+            tvec!(3usize, 5, 7),
+            tvec!(7usize, 9),
+            tvec!(4usize, 3, 8, 5),
+        ] {
+            let t = ramp::<T>(&shape, 1);
+            for from in 0..shape.len() {
+                for to in 0..shape.len() {
+                    let mut perm: Vec<usize> = (0..shape.len()).collect();
+                    perm.remove(from);
+                    perm.insert(to, from);
+                    let want: Tensor = t
+                        .to_plain_array_view::<T>()
+                        .unwrap()
+                        .permuted_axes(perm)
+                        .to_owned()
+                        .into_tensor();
+                    let got = t.clone().move_axis(from, to).unwrap();
+                    assert_eq!(got, want, "shape {shape:?} from {from} to {to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_u16() {
+        move_axis_matches_ndarray_for::<u16>();
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_f16() {
+        move_axis_matches_ndarray_for::<f16>();
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_f32() {
+        move_axis_matches_ndarray_for::<f32>();
+    }
+
+    #[test]
+    fn move_axis_matches_ndarray_u8() {
+        move_axis_matches_ndarray_for::<u8>();
     }
 }

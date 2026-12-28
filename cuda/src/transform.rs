@@ -761,7 +761,7 @@ fn split_multi_axis_reduce(
     let mut axes = op.axes.clone();
     axes.sort();
     for (i, &axis) in axes.iter().rev().enumerate() {
-        let single = Reduce { axes: tvec![axis], reducer: op.reducer };
+        let single = Reduce::new(tvec![axis], op.reducer);
         wire = patch.wire_node(format!("{node_name}.axis_{i}"), single, &[wire])?[0];
     }
     patch.shunt_outside(model, node.id.into(), wire)?;
@@ -960,8 +960,12 @@ mod tests {
         Tensor::from_shape(shape, &values)?.cast_to_dt(DatumType::BF16).map(|t| t.into_owned())
     }
 
+    /// cuDNN refuses bf16 on the cards without bf16 tensor cores, those before 8.0.
     #[test]
     fn bf16_conv_over_a_unit_spatial_axis_runs_in_two_dimensions() -> TractResult<()> {
+        if cuda_context().properties().major < 8 {
+            return Ok(());
+        }
         use tract_core::ops::cnn::{KernelFormat, PaddingSpec, PoolSpec};
         use tract_core::ops::nn::DataFormat;
         let mut model = TypedModel::default();
@@ -1006,7 +1010,7 @@ mod tests {
         let one = model.add_const("one", rctensor2(&[[1f32]]))?;
         let a = model.wire_node("a", tract_core::ops::math::add(), &[x, one])?[0];
         let host = wire_host(&mut model, a)?;
-        let sum = Reduce { axes: tvec!(1), reducer: tract_core::ops::nn::Reducer::Sum };
+        let sum = Reduce::new(tvec!(1), tract_core::ops::nn::Reducer::Sum);
         let b = model.wire_node("b", sum, &[host])?[0];
         model.select_output_outlets(&[b])?;
 

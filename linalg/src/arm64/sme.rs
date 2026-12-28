@@ -21,6 +21,11 @@ const CAN_FUSE: fn(&FusedSpec) -> bool = |f| {
 // / ShiftLeft) bit-exactly; only LeakyRelu is unsupported (kernel returns 1).
 const CAN_FUSE_I32: fn(&FusedSpec) -> bool = |f| !matches!(f, FusedSpec::LeakyRelu(_));
 
+#[cfg(tract_sme_f16f16)]
+mod f16f16;
+#[cfg(tract_sme_f16f16)]
+pub use f16f16::has_sme_f16f16;
+
 MMMExternKernel!(aarch64; sme_qmmm_i32_32x32<i32>(32,32)@(128,128) isa(Aarch64Sme2) can_fuse(CAN_FUSE_I32)
     packing[1] = i8i8 => |k| k.with_packing(crate::pack::PackedI8K4::new(32), crate::pack::PackedI8K4::new(32));
     store(i8));
@@ -52,7 +57,7 @@ unsafe fn streaming_vector_bytes() -> u64 {
 // fall back to the portable path. MUST only be called once FEAT_SME is known
 // present.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sme_geometry_supported() -> bool {
+pub(super) fn sme_geometry_supported() -> bool {
     // SVL = 512 bits = 64 bytes.
     unsafe { streaming_vector_bytes() == 64 }
 }
@@ -203,7 +208,8 @@ pub fn has_sme2() -> bool {
 }
 
 /// The SME tile for every f32 matmul but a GEMV, and for f16 ones from 32 columns: below that the
-/// Apple AMX f16 tiles, which accumulate in f16, are ahead of the f32-accumulating SME tile.
+/// Apple AMX f16 tiles, which accumulate in f16, are ahead of the f32-accumulating SME tile. An f16
+/// matmul with K under 32 and fewer than 128 rows is too small to pay for the tile either.
 fn sme_preferred(
     _isa: &IsaSet,
     dt: DatumType,
@@ -214,6 +220,11 @@ fn sme_preferred(
         (DatumType::F32 | DatumType::F16, Some(1)) => None,
         (DatumType::F32, _) => Some(sme_mmm_f32_32x32.name.as_str()),
         (DatumType::F16, Some(n)) if n < 32 => None,
+        (DatumType::F16, _)
+            if query.k.is_some_and(|k| k < 32) && query.m.is_some_and(|m| m < 128) =>
+        {
+            None
+        }
         (DatumType::F16, _) => Some(sme_mmm_f32_32x32.name.as_str()),
         _ => None,
     }
@@ -367,6 +378,28 @@ mod tests {
             assert_eq!(on_sme, n >= 32, "n={n} picked {}", mmm.name());
         }
         Ok(())
+    }
+
+    #[test]
+    fn sme_f16_unicast_f32_accumulator() -> TractResult<()> {
+        use crate::frame::mmm::tests::frame::f16_unicast_f32_accumulator;
+        let ker = &*sme_mmm_f32_32x32;
+        // The PP-OCRv5 recognizer's first failing fused matmul (issue #3699).
+        f16_unicast_f32_accumulator(ker, 3, 128, 240, 120)?;
+        f16_unicast_f32_accumulator(ker, 3, 35, 5, 37)
+    }
+
+    #[test]
+    fn f16_short_k_stays_off_sme() {
+        let isa = IsaSet::of_arch(crate::isa::Arch::Aarch64).with(crate::isa::Isa::Aarch64Sme);
+        let on_sme = |m: usize, k: usize, n: usize| {
+            let query = Query::plain(DatumType::F16, Some(m), Some(k), Some(n));
+            sme_preferred(&isa, DatumType::F16, &query, &[]).is_some()
+        };
+        assert!(!on_sme(32, 27, 3136));
+        assert!(!on_sme(96, 31, 64));
+        assert!(on_sme(96, 32, 64));
+        assert!(on_sme(128, 27, 64));
     }
 
     #[test]

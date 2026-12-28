@@ -118,7 +118,7 @@ fn read_kernel(kernel: &Tensor) -> TractResult<Tensor> {
         }
     }
     let mut plain = Tensor::zero_dt(kernel.datum_type(), kernel.shape())?;
-    let mut fill = Fill(plain.as_bytes_mut(), 0);
+    let mut fill = Fill(plain.as_bytes_mut()?, 0);
     named.stream_bytes(&mut fill)?;
     ensure!(fill.1 == fill.0.len(), "Weight {:?} streamed short", named.name());
     Ok(plain)
@@ -144,7 +144,9 @@ impl WinogradWeights {
 
     fn into_tensor(self) -> Tensor {
         let (dt, co, ci) = (self.dt, self.co, self.ci);
-        Tensor::from_storage(dt, &[36, 1, co, ci], self)
+        // SAFETY: the plain bytes exposed are `transformed_weights`, a `[36, 1, co, ci]` tensor of
+        // `dt`.
+        unsafe { Tensor::from_storage(dt, &[36, 1, co, ci], self) }
     }
 
     /// The transformed weights, computed afresh and not kept.
@@ -199,9 +201,10 @@ impl TensorStorage for WinogradWeights {
         self.host.get().and_then(|h| h.as_plain_ram_storage())
     }
 
-    fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
+    unsafe fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
         self.materialize().ok()?;
-        Arc::make_mut(self.host.get_mut()?).as_plain_ram_storage_mut()
+        // SAFETY: forwards this method's own contract to the host tensor it stands for.
+        unsafe { Arc::make_mut(self.host.get_mut()?).as_plain_ram_storage_mut() }
     }
 
     fn into_plain_ram(self: Box<Self>) -> Option<PlainStorage> {

@@ -6,8 +6,6 @@ pub mod sum;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
-use tract_data::TractResult;
-
 use crate::LADatum;
 
 use super::element_wise_helper::{map_reduce_slice_with_alignment, reduce_slice_with_alignment};
@@ -105,6 +103,14 @@ macro_rules! reduce_kernel {
             #[allow(non_camel_case_types)]
             pub struct $func;
 
+            const _: () = {
+                #[allow(unused_imports)]
+                use crate::frame::reduce::ReduceKer;
+                impl $func {
+                    $run
+                }
+            };
+
             impl crate::frame::reduce::ReduceKer<$ti, $params> for $func {
                 #[inline(always)]
                 fn name() -> &'static str {
@@ -126,7 +132,10 @@ macro_rules! reduce_kernel {
                 fn neutral() -> $ti {
                     $neutral
                 }
-                $run
+                #[inline(always)]
+                unsafe fn run(vec: &[$ti], params: $params) -> $ti {
+                    $func::run(vec, params)
+                }
                 $reduce_two
             }
         }
@@ -139,15 +148,15 @@ where
     T: Copy + Debug + PartialEq + Send + Sync,
 {
     fn name(&self) -> &'static str;
-    fn run(&self, vec: &[T]) -> TractResult<T> {
+    fn run(&self, vec: &[T]) -> T {
         self.run_with_params(vec, Params::default())
     }
-    fn run_with_params(&self, vec: &[T], params: Params) -> TractResult<T>;
+    fn run_with_params(&self, vec: &[T], params: Params) -> T;
 }
 
 dyn_clone::clone_trait_object!(<T, Params> Reduce<T, Params> where T: Copy, Params: Copy);
 
-#[derive(Debug, Clone, new)]
+#[derive(Debug, Clone)]
 pub struct ReduceImpl<K, T, Params = ()>
 where
     T: LADatum,
@@ -155,6 +164,21 @@ where
     K: ReduceKer<T, Params> + Clone,
 {
     phantom: PhantomData<(K, T, Params)>,
+}
+
+impl<K, T, Params> ReduceImpl<K, T, Params>
+where
+    T: LADatum,
+    Params: Copy + Send + Sync + Debug + 'static + Default,
+    K: ReduceKer<T, Params> + Clone,
+{
+    /// A runner over the kernel `K`.
+    ///
+    /// # Safety
+    /// The host CPU must support the instruction set `K` is registered for.
+    pub unsafe fn new() -> Self {
+        ReduceImpl { phantom: PhantomData }
+    }
 }
 
 impl<K, T, Params> Reduce<T, Params> for ReduceImpl<K, T, Params>
@@ -167,10 +191,12 @@ where
         K::name()
     }
 
-    fn run_with_params(&self, vec: &[T], params: Params) -> TractResult<T> {
+    fn run_with_params(&self, vec: &[T], params: Params) -> T {
+        // SAFETY: `new` is unsafe, its caller vouched for the instruction set, and the helper
+        // hands the kernel nr-sized aligned slices.
         reduce_slice_with_alignment(
             vec,
-            |data| K::run(data, params),
+            |data| unsafe { K::run(data, params) },
             K::nr(),
             K::alignment_bytes(),
             K::neutral(),
@@ -193,9 +219,14 @@ where
     fn nr() -> usize;
     fn neutral() -> T;
     fn reduce_two(a: T, b: T) -> T;
-    fn run(vec: &[T], params: Params) -> T;
-    fn red() -> Box<dyn Reduce<T, Params>> {
-        Box::new(ReduceImpl::<Self, T, Params>::new())
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for, and `vec`
+    /// must be a multiple of `nr()` items aligned to `alignment_bytes()`.
+    unsafe fn run(vec: &[T], params: Params) -> T;
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for.
+    unsafe fn red() -> Box<dyn Reduce<T, Params>> {
+        Box::new(unsafe { ReduceImpl::<Self, T, Params>::new() })
     }
 }
 
@@ -271,6 +302,14 @@ macro_rules! map_reduce_kernel {
             #[allow(non_camel_case_types)]
             pub struct $func;
 
+            const _: () = {
+                #[allow(unused_imports)]
+                use crate::frame::reduce::MapReduceKer;
+                impl $func {
+                    $run
+                }
+            };
+
             impl crate::frame::reduce::MapReduceKer<$ti, $params> for $func {
                 #[inline(always)]
                 fn name() -> &'static str {
@@ -296,7 +335,10 @@ macro_rules! map_reduce_kernel {
                 fn reduce_neutral() -> $ti {
                     $reduce_neutral
                 }
-                $run
+                #[inline(always)]
+                unsafe fn run(vec: &mut [$ti], params: $params) -> $ti {
+                    $func::run(vec, params)
+                }
                 $reduce_two
             }
         }
@@ -309,15 +351,15 @@ where
     T: Copy + Debug + PartialEq + Send + Sync,
 {
     fn name(&self) -> &'static str;
-    fn run(&self, vec: &mut [T]) -> TractResult<T> {
+    fn run(&self, vec: &mut [T]) -> T {
         self.run_with_params(vec, Params::default())
     }
-    fn run_with_params(&self, vec: &mut [T], params: Params) -> TractResult<T>;
+    fn run_with_params(&self, vec: &mut [T], params: Params) -> T;
 }
 
 dyn_clone::clone_trait_object!(<T, Params> MapReduce<T, Params> where T: Copy, Params: Copy);
 
-#[derive(Debug, Clone, new)]
+#[derive(Debug, Clone)]
 pub struct MapReduceImpl<K, T, Params = ()>
 where
     T: LADatum,
@@ -325,6 +367,21 @@ where
     K: MapReduceKer<T, Params> + Clone,
 {
     phantom: PhantomData<(K, T, Params)>,
+}
+
+impl<K, T, Params> MapReduceImpl<K, T, Params>
+where
+    T: LADatum,
+    Params: Copy + Send + Sync + Debug + 'static + Default,
+    K: MapReduceKer<T, Params> + Clone,
+{
+    /// A runner over the kernel `K`.
+    ///
+    /// # Safety
+    /// The host CPU must support the instruction set `K` is registered for.
+    pub unsafe fn new() -> Self {
+        MapReduceImpl { phantom: PhantomData }
+    }
 }
 
 impl<K, T, Params> MapReduce<T, Params> for MapReduceImpl<K, T, Params>
@@ -336,10 +393,12 @@ where
     fn name(&self) -> &'static str {
         K::name()
     }
-    fn run_with_params(&self, vec: &mut [T], params: Params) -> TractResult<T> {
+    fn run_with_params(&self, vec: &mut [T], params: Params) -> T {
+        // SAFETY: `new` is unsafe, its caller vouched for the instruction set, and the helper
+        // hands the kernel nr-sized aligned slices.
         map_reduce_slice_with_alignment(
             vec,
-            |data| K::run(data, params),
+            |data| unsafe { K::run(data, params) },
             K::nr(),
             K::alignment_bytes(),
             K::map_neutral(),
@@ -364,9 +423,14 @@ where
     fn map_neutral() -> T;
     fn reduce_neutral() -> T;
     fn reduce_two(a: T, b: T) -> T;
-    fn run(vec: &mut [T], params: Params) -> T;
-    fn red() -> Box<dyn MapReduce<T, Params>> {
-        Box::new(MapReduceImpl::<Self, T, Params>::new())
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for, and `vec`
+    /// must be a multiple of `nr()` items aligned to `alignment_bytes()`.
+    unsafe fn run(vec: &mut [T], params: Params) -> T;
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for.
+    unsafe fn red() -> Box<dyn MapReduce<T, Params>> {
+        Box::new(unsafe { MapReduceImpl::<Self, T, Params>::new() })
     }
 }
 
@@ -395,10 +459,11 @@ pub mod test {
         Params: Copy + Send + Sync + Debug + 'static + Default,
     {
         crate::setup_test_logger();
-        let op = K::red();
+        // SAFETY: these tests run only where the host offers the kernel's instruction set.
+        let op = unsafe { K::red() };
         let expected = values.iter().fold(neutral, |acc, i| reference_reducer(acc, *i));
         let found = values;
-        let red = op.run_with_params(found, params).unwrap();
+        let red = op.run_with_params(found, params);
         tensor0(red)
             .close_enough(&tensor0(expected), true)
             .map_err(|e| TestCaseError::fail(e.root_cause().to_string()))?;
@@ -434,12 +499,13 @@ pub mod test {
         Params: Copy + Send + Sync + Debug + 'static + Default,
     {
         crate::setup_test_logger();
-        let op = K::red();
+        // SAFETY: these tests run only where the host offers the kernel's instruction set.
+        let op = unsafe { K::red() };
         let mut found = values.to_vec();
         let expected_values = values.iter().copied().map(reference_map).collect_vec();
         let expected_reduced =
             expected_values.iter().fold(map_neutral, |acc, i| reference_reducer(acc, *i));
-        let red = op.run_with_params(&mut found, params).unwrap();
+        let red = op.run_with_params(&mut found, params);
         tensor1(&found)
             .close_enough(&tensor1(&expected_values), Approximation::SuperApproximate)
             .map_err(|e| TestCaseError::fail(e.root_cause().to_string()))?;

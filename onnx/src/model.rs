@@ -247,7 +247,10 @@ impl Default for Onnx {
             op_register: Default::default(),
             use_output_shapes: Default::default(),
             ignore_output_types: Default::default(),
+            #[cfg(not(any(target_os = "qnx", target_os = "nto")))]
             provider: Arc::new(data_resolver::MmapDataResolver),
+            #[cfg(any(target_os = "qnx", target_os = "nto"))]
+            provider: Arc::new(data_resolver::FopenDataResolver),
             ignore_value_info: false,
             lazy_external_data: false,
         }
@@ -382,20 +385,20 @@ impl Framework<pb::ModelProto, InferenceModel> for Onnx {
         Ok(model)
     }
 
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", target_os = "qnx", target_os = "nto"))]
     fn proto_model_for_path(&self, p: impl AsRef<path::Path>) -> TractResult<pb::ModelProto> {
         let p = p.as_ref();
         let mut file = fs::File::open(p).with_context(|| format!("Opening {p:?}"))?;
         Ok(self.proto_model_for_read(&mut file)?)
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(any(target_family = "wasm", target_os = "qnx", target_os = "nto")))]
     fn proto_model_for_path(&self, p: impl AsRef<path::Path>) -> TractResult<pb::ModelProto> {
         let p = p.as_ref();
         let map = unsafe {
             memmap2::Mmap::map(&fs::File::open(p).with_context(|| format!("Opening {p:?}"))?)?
         };
-        Ok(crate::pb::ModelProto::decode(&*map)?)
+        Ok(crate::pb::ModelProto::decode(bytes::Bytes::from_owner(map))?)
     }
 
     fn proto_model_for_read(&self, r: &mut dyn std::io::Read) -> TractResult<pb::ModelProto> {

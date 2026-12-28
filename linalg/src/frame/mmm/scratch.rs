@@ -1,4 +1,7 @@
-use super::{FusedKerSpec, FusedSpec, MatMatMulKer, OutputStoreKer};
+use super::{
+    EagerPackedInput, FusedKerSpec, FusedSpec, MMMInputValue, MatMatMulKer, OutputStore,
+    OutputStoreKer,
+};
 use crate::{BinOp, LADatum};
 use downcast_rs::{Downcast, impl_downcast};
 use std::cell::RefCell;
@@ -78,6 +81,8 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     remnant_right: usize,
     /// `k` of the first `AddMatMul`, 0 if there is none.
     pub(super) matmul_k: usize,
+    /// The panels of the first `AddMatMul`, empty if there is none.
+    pub(super) panel_bytes: PanelBytes,
     /// Whether the last `AddMatMul` whose operands differ in eagerness has an eager `a`.
     pub(super) prefer_col_outer: bool,
     /// Whether an `AddMatMul` takes `a` through a [`super::PanelExtractInput`]. The
@@ -85,6 +90,57 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     /// row-outer and unblocked: each A panel is extracted once per rectangle, at
     /// the cost of re-streaming B per A panel.
     pub(super) extracts_a: bool,
+    /// One eager product plus one store: their per-tile specs are written directly.
+    simple: Option<SimpleTile>,
+    border_direct: bool,
+    #[cfg(target_arch = "x86_64")]
+    native_x86_64: bool,
+}
+
+/// Bytes a kernel reads for a panel of each operand of a product.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct PanelBytes {
+    pub(super) a: usize,
+    pub(super) b: usize,
+}
+
+impl PanelBytes {
+    /// The panels of `a` and `b` over `k`. The elements of an input that is not packed ahead count
+    /// as accumulators.
+    pub(super) fn new<K: MatMatMulKer>(
+        ker: &K,
+        a: &dyn MMMInputValue,
+        b: &dyn MMMInputValue,
+        k: usize,
+    ) -> PanelBytes {
+        if k == 0 {
+            return PanelBytes::default();
+        }
+        let panel = |input: &dyn MMMInputValue, r: usize| {
+            input
+                .downcast_ref::<EagerPackedInput>()
+                .map_or(r * k * K::Acc::datum_type().size_of(), |packed| packed.panel_bytes)
+        };
+        PanelBytes { a: panel(a, ker.mr()), b: panel(b, ker.nr()) }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EagerPanels {
+    a_base: usize,
+    b_base: usize,
+    a_panel_bytes: usize,
+    b_panel_bytes: usize,
+    k: usize,
+    packing: usize,
+}
+
+#[derive(Debug)]
+struct SimpleTile {
+    add_ker_spec: usize,
+    store_ker_spec: usize,
+    add: EagerPanels,
+    store: OutputStore,
 }
 
 #[derive(Debug, new)]
@@ -96,6 +152,10 @@ struct LocDependent {
     // offset of its associated dynamic-size buffers
     buffer_a: Option<usize>,
     buffer_b: Option<usize>,
+    // eager packed operands: panel pointers are plain base + panel * stride
+    eager: Option<EagerPanels>,
+    // direct store: tile pointer is base + tile strides
+    store: Option<OutputStore>,
 }
 
 impl<TI: LADatum> ScratchSpace for ScratchSpaceImpl<TI> {}
@@ -169,13 +229,28 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.valid_right_tiles = n / ker.nr();
         self.remnant_right = n % ker.nr();
         self.matmul_k = 0;
+        self.panel_bytes = PanelBytes::default();
         self.prefer_col_outer = false;
         self.extracts_a = false;
+        self.simple = None;
+        self.border_direct = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.native_x86_64 = ker.arch() == Some(crate::isa::Arch::X86_64);
+        }
         let mut seen_matmul = false;
         let mut offset = 0;
         let mut align = std::mem::size_of::<*const ()>();
         fn ld(spec: usize, uspec: usize, loc: usize) -> LocDependent {
-            LocDependent { spec, ker_spec: uspec, loc, buffer_a: None, buffer_b: None }
+            LocDependent {
+                spec,
+                ker_spec: uspec,
+                loc,
+                buffer_a: None,
+                buffer_b: None,
+                eager: None,
+                store: None,
+            }
         }
         for (ix, spec) in specs.iter().enumerate() {
             offset = offset.next_multiple_of(&align);
@@ -247,7 +322,9 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     } else {
                         store.item_size * ker.mr() * ker.nr()
                     };
-                    self.loc_dependent.push(ld(ix, self.ker_specs.len(), offset));
+                    let mut ld = ld(ix, self.ker_specs.len(), offset);
+                    ld.store = Some(*store);
+                    self.loc_dependent.push(ld);
                     offset += tile_bytes;
                     FusedKerSpec::Done
                 }
@@ -258,6 +335,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     let k = a.k();
                     if !seen_matmul {
                         self.matmul_k = k;
+                        self.panel_bytes = PanelBytes::new(ker, &**a, &**b, k);
                         seen_matmul = true;
                     }
                     if let Some(col) = spec.prefer_col_outer() {
@@ -278,7 +356,22 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         // panels than `m` and `n` call for: keep it out of the kernel.
                         continue;
                     }
+                    let eager = match (
+                        a.downcast_ref::<EagerPackedInput>(),
+                        b.downcast_ref::<EagerPackedInput>(),
+                    ) {
+                        (Some(ea), Some(eb)) => Some(EagerPanels {
+                            a_base: ea.packed.as_ptr() as usize,
+                            b_base: eb.packed.as_ptr() as usize,
+                            a_panel_bytes: ea.panel_bytes,
+                            b_panel_bytes: eb.panel_bytes,
+                            k,
+                            packing: *packing,
+                        }),
+                        _ => None,
+                    };
                     let mut ld = ld(ix, self.ker_specs.len(), offset);
+                    ld.eager = eager;
                     offset += std::mem::size_of::<AddMatMulTemp>();
                     if let Some(tmp) = a_buffer {
                         align = tmp.align().lcm(&align);
@@ -307,6 +400,31 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.blob_size = offset;
         self.blob_align = align;
 
+        if self.loc_dependent.len() == 2 {
+            let (mut add, mut store, mut ok) = (None, None, true);
+            for ld in &self.loc_dependent {
+                if let Some(e) = ld.eager {
+                    if add.is_some() {
+                        ok = false;
+                    }
+                    add = Some((ld.ker_spec, e));
+                } else if let Some(s) = ld.store {
+                    if store.is_some() {
+                        ok = false;
+                    }
+                    store = Some((ld.ker_spec, s));
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                if let (Some((add_ker_spec, add)), Some((store_ker_spec, store))) = (add, store) {
+                    self.simple = Some(SimpleTile { add_ker_spec, store_ker_spec, add, store });
+                }
+            }
+        }
+
+        self.border_direct = partial_m_direct(ker, specs, self.remnant_down, ker.nr());
         self.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -336,6 +454,8 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
     {
         TLS.with_borrow_mut(|tls| {
             tls.sync(self);
+            #[cfg(target_arch = "x86_64")]
+            let _mxcsr = self.native_x86_64.then(crate::x86_64::KernelMxcsr::enter);
             f(self, tls)
         })
     }
@@ -392,10 +512,37 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         unsafe {
             use FusedKerSpec as FKS;
             use FusedSpec as FS;
+            if let Some(p) = &self.simple {
+                let dst = tls.ker_specs::<TI>();
+                *dst.get_unchecked_mut(p.add_ker_spec) = FKS::AddMatMul {
+                    k: p.add.k,
+                    pa: (p.add.a_base as *const u8).add(down * p.add.a_panel_bytes),
+                    pb: (p.add.b_base as *const u8).add(right * p.add.b_panel_bytes),
+                    packing: p.add.packing,
+                };
+                *dst.get_unchecked_mut(p.store_ker_spec) = FKS::Store(p.store.tile_c(down, right));
+                return Ok(());
+            }
             let ScratchSpaceImpl { ker_specs, loc_dependent, .. } = self;
             // Empty products have no kernel spec.
             debug_assert!(ker_specs.len() <= specs.len() + 2);
-            for LocDependent { spec, ker_spec, loc, buffer_a, buffer_b } in loc_dependent {
+            for LocDependent { spec, ker_spec, loc, buffer_a, buffer_b, eager, store } in
+                loc_dependent
+            {
+                if let Some(e) = eager {
+                    *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) = FKS::AddMatMul {
+                        k: e.k,
+                        pa: (e.a_base as *const u8).add(down * e.a_panel_bytes),
+                        pb: (e.b_base as *const u8).add(right * e.b_panel_bytes),
+                        packing: e.packing,
+                    };
+                    continue;
+                }
+                if let Some(s) = store {
+                    *tls.ker_specs::<TI>().get_unchecked_mut(*ker_spec) =
+                        FKS::Store(s.tile_c(down, right));
+                    continue;
+                }
                 let spec = specs.get_unchecked(*spec);
                 let it = match spec {
                     FS::BinPerRow(v, op) => {
@@ -482,10 +629,22 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             // is set only together with a direct store, so the scratch copy
             // is skipped for the same tile. Every other kernel and every
             // short-N or non-contiguous store stays on the scratch path.
-            let direct = partial_m_direct(ker, specs, m_remnant, n_remnant);
-            for LocDependent { spec, ker_spec: uspec, loc, buffer_a, buffer_b } in
+            let direct = self.border_direct
+                && down >= self.valid_down_tiles
+                && right < self.valid_right_tiles;
+            for LocDependent { spec, ker_spec: uspec, loc, buffer_a, buffer_b, eager, store: _ } in
                 &self.loc_dependent
             {
+                if let Some(e) = eager {
+                    let packing = if direct { e.packing | (m_remnant << 8) } else { e.packing };
+                    *tls.ker_specs::<TI>().get_unchecked_mut(*uspec) = FKS::AddMatMul {
+                        k: e.k,
+                        pa: (e.a_base as *const u8).add(down * e.a_panel_bytes),
+                        pb: (e.b_base as *const u8).add(right * e.b_panel_bytes),
+                        packing,
+                    };
+                    continue;
+                }
                 let loc = tls.blob.as_mut_ptr().add(*loc);
                 let spec = specs.get_unchecked(*spec);
                 let it = match spec {
@@ -494,9 +653,10 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         let ptr = if m_remnant < ker.mr() {
                             if m_remnant > 0 {
                                 buf.get_unchecked_mut(..m_remnant).copy_from_slice(
-                                    v.as_slice_unchecked()
-                                        .get_unchecked(down * ker.mr()..)
-                                        .get_unchecked(..m_remnant),
+                                    std::slice::from_raw_parts(
+                                        v.as_ptr_unchecked::<TI>().add(down * ker.mr()),
+                                        m_remnant,
+                                    ),
                                 );
                             }
                             // The kernel computes on the tail lanes before their
@@ -524,9 +684,10 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         let ptr = if n_remnant < ker.nr() {
                             if n_remnant > 0 {
                                 buf.get_unchecked_mut(..n_remnant).copy_from_slice(
-                                    v.as_slice_unchecked()
-                                        .get_unchecked(right * ker.nr()..)
-                                        .get_unchecked(..n_remnant),
+                                    std::slice::from_raw_parts(
+                                        v.as_ptr_unchecked::<TI>().add(right * ker.nr()),
+                                        n_remnant,
+                                    ),
                                 );
                             }
                             buf.get_unchecked_mut(n_remnant..)
@@ -601,6 +762,14 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                                     if store.datum_type == DatumType::BF16 {
                                         *(item as *mut TI as *mut f32) =
                                             (*(src as *const bf16)).to_f32();
+                                    } else if store.datum_type == DatumType::F16
+                                        && TI::datum_type() == DatumType::F32
+                                    {
+                                        // Widen the residual just like a full tile. Reading it as
+                                        // TI would interpret two f16 values as one f32 (and can
+                                        // read past the operand at the last element).
+                                        *(item as *mut TI as *mut f32) =
+                                            (*(src as *const f16)).to_f32();
                                     } else {
                                         *item = *(src as *const TI);
                                     }

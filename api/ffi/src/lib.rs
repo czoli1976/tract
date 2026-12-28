@@ -1,8 +1,10 @@
 #![allow(clippy::missing_safety_doc)]
 
 use anyhow::{Context, Result};
+use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use tract::{State, Tensor};
 use tract_api::{
     AsFact, DatumType, DimInterface, FactInterface, InferenceModelInterface, ModelInterface,
@@ -13,6 +15,10 @@ use tract_api::{
 /// Used as a return type of functions that can encounter errors.
 /// If the function encountered an error, you can retrieve it using the `tract_get_last_error`
 /// function
+///
+/// A panic inside tract is reported as an error too. An object the call was changing, such as a
+/// model or a state, must then be destroyed, not used again. On the CPU, a run does not change its
+/// runnable, which can serve the next one.
 #[repr(C)]
 #[allow(non_camel_case_types)]
 #[derive(Debug, PartialEq, Eq)]
@@ -28,7 +34,9 @@ thread_local! {
 }
 
 fn wrap<F: FnOnce() -> anyhow::Result<()>>(func: F) -> TRACT_RESULT {
-    match func() {
+    let result = catch_unwind(AssertUnwindSafe(func))
+        .unwrap_or_else(|panic| Err(anyhow::anyhow!("tract panicked: {}", panic_message(&*panic))));
+    match result {
         Ok(_) => TRACT_RESULT::TRACT_RESULT_OK,
         Err(e) => {
             let msg = format!("{e:?}");
@@ -44,6 +52,14 @@ fn wrap<F: FnOnce() -> anyhow::Result<()>>(func: F) -> TRACT_RESULT {
             TRACT_RESULT::TRACT_RESULT_KO
         }
     }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(|s| s.as_str()))
+        .unwrap_or("no message")
 }
 
 /// Retrieve the last error that happened in this thread. A function encountered an error if
@@ -94,8 +110,9 @@ macro_rules! release {
     ($ptr:expr) => {
         wrap(|| unsafe {
             check_not_null!($ptr, *$ptr);
-            let _ = Box::from_raw(*$ptr);
+            let object = Box::from_raw(*$ptr);
             *$ptr = std::ptr::null_mut();
+            drop(object);
             Ok(())
         })
     };
@@ -1101,9 +1118,22 @@ pub unsafe extern "C" fn tract_tensor_from_bytes(
     wrap(|| unsafe {
         check_not_null!(tensor);
         *tensor = std::ptr::null_mut();
-        let shape = std::slice::from_raw_parts(shape, rank);
-        let len = shape.iter().product::<usize>();
-        let data = std::slice::from_raw_parts(data as *const u8, len * datum_type.size_of());
+        let shape = if rank == 0 {
+            &[]
+        } else {
+            check_not_null!(shape);
+            std::slice::from_raw_parts(shape, rank)
+        };
+        let len = shape
+            .iter()
+            .try_fold(datum_type.size_of(), |acc, &d| acc.checked_mul(d))
+            .context("Tensor byte size overflows usize")?;
+        let data = if len == 0 {
+            &[]
+        } else {
+            check_not_null!(data);
+            std::slice::from_raw_parts(data as *const u8, len)
+        };
         let it = Tensor::from_bytes(datum_type, shape, data)?;
         *tensor = Box::into_raw(Box::new(TractTensor(it)));
         Ok(())
@@ -1796,5 +1826,25 @@ unsafe fn state_run(
             *(outputs.add(i)) = Box::into_raw(Box::new(TractTensor(value)))
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last_error() -> String {
+        unsafe { CStr::from_ptr(tract_get_last_error()) }.to_string_lossy().into_owned()
+    }
+
+    /// A panic inside a C API call comes back as an error with its message, and the next call on
+    /// the thread works.
+    #[test]
+    fn wrap_reports_a_panic_as_an_error() {
+        assert_eq!(wrap(|| panic!("tract test panic")), TRACT_RESULT::TRACT_RESULT_KO);
+        assert!(last_error().contains("tract panicked: tract test panic"), "{}", last_error());
+        assert_eq!(wrap(|| Ok(())), TRACT_RESULT::TRACT_RESULT_OK);
+        assert_eq!(wrap(|| anyhow::bail!("plain error")), TRACT_RESULT::TRACT_RESULT_KO);
+        assert!(last_error().contains("plain error"), "{}", last_error());
     }
 }

@@ -143,6 +143,14 @@ impl MmmDispatch {
             panel_extractors: crate::mmm_routines::extractors_for(&isa),
         };
         dispatch.runnable = crate::mmm_routines::runnable_for(&isa);
+        if dispatch.runnable.is_empty() {
+            // inventory registers kernels from .init_array constructors, emitted
+            // only for the target_os values it knows; on any other target the
+            // build links and the registry stays empty.
+            log::error!(
+                "no matmul kernels registered; on QNX this means inventory is older than 0.3.26 and skipped target_os = \"qnx\""
+            );
+        }
         let ggml = crate::frame::block_quant::ggml_extractors(
             &dispatch.runnable,
             &dispatch.panel_extractors,

@@ -6,6 +6,7 @@ use multithread::Executor;
 use crate::internal::*;
 use crate::model::{Fact, Graph, OutletId};
 use crate::ops::konst::Const;
+use crate::runtime::PlanMeters;
 use crate::runtime::RunOptions;
 
 use self::order::{
@@ -255,6 +256,10 @@ where
     /// The `Const` nodes and their values, seeded into the value table of every fresh
     /// session's first turn.
     const_values: Vec<(usize, TValue)>,
+    /// Registered by the runtime preparing the plan, or on its first run
+    /// through [`State::run`](crate::runtime::State::run): plans only run
+    /// internally never reach the recorder.
+    pub(crate) meters: std::sync::OnceLock<PlanMeters>,
 }
 
 impl<F, O> SimplePlan<F, O>
@@ -492,6 +497,7 @@ where
             executor: options.executor.clone(),
             turn_handler: None,
             const_values,
+            meters: Default::default(),
         })
     }
 
@@ -784,13 +790,15 @@ where
         ) -> Result<TVec<TValue>, E>,
         E: Into<anyhow::Error> + Send + Sync + 'static,
     {
-        if let Some(executor) = self.plan().executor.as_ref() {
-            tract_linalg::multithread::multithread_tract_scope(executor.clone(), || {
+        tract_data::buffer_cache::scope(|| {
+            if let Some(executor) = self.plan().executor.as_ref() {
+                tract_linalg::multithread::multithread_tract_scope(executor.clone(), || {
+                    self.do_exec_plan_with_eval(eval)
+                })
+            } else {
                 self.do_exec_plan_with_eval(eval)
-            })
-        } else {
-            self.do_exec_plan_with_eval(eval)
-        }
+            }
+        })
     }
 
     fn do_exec_plan_with_eval<Eval, E>(&mut self, mut eval: Eval) -> TractResult<()>

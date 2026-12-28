@@ -8,7 +8,6 @@ use crate::mmm_tiers::MmmTier;
 use crate::pack::PackedFormat;
 #[cfg(tract_avx512bf16)]
 use crate::pack::PackedHalfPairs;
-#[cfg(any(tract_avx512vnni, tract_avxvnni, tract_amx_int8))]
 use crate::pack::PackedI8K4;
 
 #[cfg(tract_amx_int8)]
@@ -218,7 +217,7 @@ MMMExternKernel! { x86_64; avx_mmm_i32_8x4<i32>(8,4)@(256,4) isa(X86_64Avx)
 }
 
 MMMExternKernel! { x86_64; avx2_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2)
-    packing[1] = i8i8 => |k| k.with_packing(PackedFormat::new(DatumType::I8, 8, 256), PackedFormat::new(DatumType::I8, 8, 4));
+    packing[1] = i8i8 => |k| k.with_packing(PackedI8K4::new(8), PackedI8K4::new(8));
 
     store(i8)
 }
@@ -281,13 +280,13 @@ MMMExternKernel! { x86_64; avxvnni_mmm_i32_8x8<i32>(8,8)@(256,4) isa(X86_64Avx2,
 // Same epilogue as avx512vnni_mmm_i32_8x8 (8x8 ymm accumulators), but the i8i8
 // matmul inner loop uses TDPBSSD (16-M x 16-N x 64-K mul-acc per instruction)
 // over AMX tiles. A's packing is novel (PackedAmxA, M-major-within-panel,
-// K-padded to multiples of 64); B reuses VNNI's K=4-inner PackedI8K4 layout
-// unchanged. TDPBSSD is s8 x s8 so no +128 bias trick — accumulators are
-// bit-identical to AVX2/VNNI. Gated by `isa(X86_64Avx512f, X86_64AmxInt8)` (= CPUID amx-int8
+// K-padded to multiples of 64); B has VNNI's K=4-inner PackedI8K4 layout, padded
+// alike as a tile load reads 64 K. TDPBSSD is s8 x s8 so no +128 bias trick —
+// accumulators are bit-identical to AVX2/VNNI. Gated by `isa(X86_64Avx512f, X86_64AmxInt8)` (= CPUID amx-int8
 // AND Linux XSAVE permission via arch_prctl).
 #[cfg(tract_amx_int8)]
 MMMExternKernel! { x86_64; avx512amx_mmm_i32_8x8<i32>(8,8)@(64,4) isa(X86_64Avx512f, X86_64AmxInt8)
-    packing[1] = i8i8 => |k| k.with_packing(PackedAmxA::new(8), PackedI8K4::new(8));
+    packing[1] = i8i8 => |k| k.with_packing(PackedAmxA::new(8), PackedI8K4::new(8).with_k_alignment(64));
 
     store(i8)
 }
@@ -304,7 +303,7 @@ MMMExternKernel! { x86_64; avx512amx_mmm_i32_8x8<i32>(8,8)@(64,4) isa(X86_64Avx5
 // unknown-shape matmuls.
 #[cfg(tract_amx_int8)]
 MMMExternKernel! { x86_64; avx512amx_mmm_i32_16x16<i32>(16,16)@(64,4) isa(X86_64Avx512f, X86_64AmxInt8)
-    packing[1] = i8i8 => |k| k.with_packing(PackedAmxA::new(16), PackedI8K4::new(16));
+    packing[1] = i8i8 => |k| k.with_packing(PackedAmxA::new(16), PackedI8K4::new(16).with_k_alignment(64));
 
     boost(|| 100)
     store(i8)
@@ -721,6 +720,20 @@ mod tests {
             let a: Vec<f32> = (0..m * k).map(|i| specials[i % specials.len()]).collect();
             let b: Vec<f32> = (0..k).map(|i| ((i % 7) as f32 - 3.0) / 4.0).collect();
             PackedPackedProblem::frame(&*avx512_mmm_f32_128x1, 1, m, 1, a, b).check()?;
+        }
+        Ok(())
+    }
+
+    /// The largest products two i8 can make, summed over k: the pairwise i16 products must neither
+    /// saturate nor wrap, k off the K=4 block included.
+    #[test]
+    fn avx2_8x8_i8i8_extreme_values() -> TractResult<()> {
+        use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+        for k in [1usize, 2, 3, 4, 7, 64] {
+            for (a, b) in [(-128f32, -128f32), (-128., 127.), (127., -128.), (127., 127.)] {
+                let (a, b) = (vec![a; 8 * k], vec![b; 8 * k]);
+                PackedPackedProblem::kernel(&*avx2_mmm_i32_8x8, 1, a, b).check()?;
+            }
         }
         Ok(())
     }

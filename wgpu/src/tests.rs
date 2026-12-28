@@ -834,7 +834,7 @@ fn f16_keeps_f32_intermediates() -> TractResult<()> {
     let sum_model = |dt: DatumType| {
         let mut model = TypedModel::default();
         let x = model.add_source("x", dt.fact([2, 4096]))?;
-        let y = model.wire_node("sum", Reduce { axes: tvec![1], reducer: Reducer::Sum }, &[x])?[0];
+        let y = model.wire_node("sum", Reduce::new(tvec![1], Reducer::Sum), &[x])?[0];
         model.select_output_outlets(&[y])?;
         Ok(model)
     };
@@ -1190,6 +1190,35 @@ fn launch_tape_is_recorded_on_the_second_run_and_dropped_with_its_runnable() -> 
     with_wgpu_queue(|q| q.flush())?;
     held.push(tapes_held()?);
     ensure!(held == [0, 1, 1, 0], "tapes held: {held:?}");
+    Ok(())
+}
+
+#[test]
+fn launch_tape_reports_every_run_replays_included() -> TractResult<()> {
+    use metrics_util::debugging::DebugValue;
+    use metrics_util::debugging::DebuggingRecorder;
+    let shape = [1, 4, 32, 32];
+    let recorder = DebuggingRecorder::new();
+    let gpu = metrics::with_local_recorder(&recorder, || prepare_taped(residual_chain(&shape)?))?;
+    let mut state = gpu.spawn()?;
+    for seed in 0..6 {
+        let inputs = tvec!(taped_frame(&shape, seed)?.into());
+        if seed % 2 == 0 {
+            gpu.run(inputs)?
+        } else {
+            state.run(inputs)?
+        };
+    }
+    let runs: Vec<_> = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, _, _, _)| key.key().name() == "tract_plan_run_seconds")
+        .map(|(_, _, _, value)| value)
+        .collect();
+    let [DebugValue::Histogram(runs)] = &runs[..] else { bail!("{runs:?}") };
+    ensure!(runs.len() == 6, "{} runs reported", runs.len());
     Ok(())
 }
 

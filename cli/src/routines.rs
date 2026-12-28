@@ -50,7 +50,9 @@ fn family(factory: &RoutineFactory) -> (u8, &'static str) {
         RoutineFactory::F32Param(_) | RoutineFactory::F16Param(_) => {
             (1, "element-wise, scalar parameter")
         }
-        RoutineFactory::F32Reduce(_) | RoutineFactory::F16Reduce(_) => (2, "reduction"),
+        RoutineFactory::F32Reduce(_)
+        | RoutineFactory::F16Reduce(_)
+        | RoutineFactory::F16SumF32 { .. } => (2, "reduction"),
         RoutineFactory::F32MapReduce(_) => (3, "map-reduction"),
         RoutineFactory::RmsNormF32 { .. } | RoutineFactory::SoftmaxRowsF32 { .. } => {
             (4, "fused row-wise")
@@ -62,7 +64,10 @@ fn family(factory: &RoutineFactory) -> (u8, &'static str) {
         RoutineFactory::DepthwiseWF32 { .. }
         | RoutineFactory::DepthwiseCF32 { .. }
         | RoutineFactory::DepthwiseWF16 { .. }
-        | RoutineFactory::DepthwiseCF16 { .. } => (7, "depthwise"),
+        | RoutineFactory::DepthwiseCF16 { .. }
+        | RoutineFactory::DepthwiseRowsF32 { .. }
+        | RoutineFactory::DepthwiseRowsF16 { .. }
+        | RoutineFactory::DepthwiseS2F16 { .. } => (7, "depthwise"),
         RoutineFactory::ConvW4F32 { .. } => (8, "convolution"),
     }
 }

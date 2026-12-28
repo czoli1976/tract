@@ -1,4 +1,13 @@
+use super::conv::axis_tap_masks;
+use super::conv::mostly_interior;
+use super::conv::unpadded_planes_alias_with_min;
+use super::im2col::Im2Col;
 use crate::internal::*;
+use crate::ops::array::Pad;
+use crate::ops::array::PadMode;
+use crate::ops::cnn::PaddingSpec;
+use crate::ops::cnn::pools::PoolGeometry;
+use crate::ops::cnn::pools::PoolSpec;
 use crate::ops::matmul::pack::DynPackedExoticFact;
 use std::fmt::{Debug, Display};
 use std::ops::Range;
@@ -175,12 +184,50 @@ impl EvalOp for LazyIm2Col {
         let dt = tensor.datum_type();
         let mut values: TVec<Box<dyn MMMInputValue>> = TVec::with_capacity(self.group);
         let k_max = self.params.k_byte_offsets.iter().copied().max().unwrap_or(0);
+        #[cfg(target_arch = "aarch64")]
+        let prefetch = tract_linalg::arm64::cpu_kind() != tract_linalg::arm64::Kind::AppleM;
+        #[cfg(not(target_arch = "aarch64"))]
+        let prefetch = false;
+        // Prefetching only pays when the input streams from beyond L2; smaller inputs are
+        // already cache-resident and the per-panel hint costs more than the loads it saves.
+        let prefetch = prefetch
+            && tensor.len() * dt.size_of() > tract_linalg::cache::cache_info().l2_or_default();
+        let mut prefetch_offsets = Vec::new();
+        if prefetch {
+            for &offset in &self.params.k_byte_offsets {
+                if prefetch_offsets.last().is_none_or(|&last: &isize| (offset - last).abs() >= 64) {
+                    prefetch_offsets.push(offset);
+                }
+            }
+        }
+        let r = self.params.packer.r;
+        let step = (r > 1 && r <= self.params.n_byte_offsets.len())
+            .then(|| {
+                let offsets = &self.params.n_byte_offsets[..r];
+                let step = offsets[1] - offsets[0];
+                offsets.windows(2).all(|pair| pair[1] - pair[0] == step).then_some(step)
+            })
+            .flatten();
+        let prefetch_panels = match (prefetch, step) {
+            (true, Some(step)) => {
+                let element = self.params.packer.dt.size_of() as isize;
+                if step > element && step % element == 0 {
+                    let span = (step * r as isize) as usize;
+                    64usize.div_ceil(span).max(1)
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
         for g in 0..self.group {
             let group_offset_bytes = g as isize * self.group_stride_bytes;
             values.push(Box::new(LazyIm2colInput {
                 tensor: tensor.clone(),
                 im2col: self.params.clone(),
                 k_max,
+                prefetch_offsets: prefetch_offsets.clone(),
+                prefetch_panels,
                 group_offset_bytes,
             }));
         }
@@ -202,12 +249,221 @@ impl TypedOp for LazyIm2Col {
     as_op!();
 }
 
+/// Lazy im2col for a single-batch float convolution with symbolic spatial dimensions.
+///
+/// The matrix packing is fixed at model preparation; each state keeps only its last
+/// resolved input geometry. The existing eager op handles empty feature maps.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub(super) struct DynamicLazyIm2Col {
+    eager: Im2Col,
+    geometry: PoolGeometry,
+    packer: PackedFormat,
+    alias_min_channels: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedLazyIm2Col {
+    pad: Option<Pad>,
+    op: LazyIm2Col,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DynamicLazyIm2ColState {
+    last: Option<(Vec<usize>, Option<ResolvedLazyIm2Col>)>,
+}
+
+impl DynamicLazyIm2Col {
+    pub(super) fn new(
+        eager: Im2Col,
+        geometry: PoolGeometry,
+        packer: PackedFormat,
+        alias_min_channels: usize,
+    ) -> Self {
+        Self { eager, geometry, packer, alias_min_channels }
+    }
+
+    fn resolve(&self, shape: &[usize]) -> TractResult<Option<ResolvedLazyIm2Col>> {
+        let pool = &self.eager.pool_spec;
+        let output = pool.output_shape(shape)?;
+        ensure!(output.n().unwrap_or(&1) == &1);
+        if shape.contains(&0) || output.shape.contains(&0) {
+            return Ok(None);
+        }
+        let dt = self.packer.dt;
+        let mut geo = self.geometry.to_concrete(shape)?.into_owned();
+        let taps = geo.patch.standard_layout_data_field.len();
+        let r = self.packer.r;
+        ensure!((1..=64).contains(&taps) && (1..=64).contains(&r));
+        let aliasing =
+            !cfg!(any(target_arch = "x86", target_arch = "x86_64", target_vendor = "apple"))
+                && geo.patch.spec.strides.iter().all(|&s| s == 1)
+                && unpadded_planes_alias_with_min(
+                    &tract_linalg::cache::cache_info(),
+                    geo.input_shape.c_stride() * dt.size_of(),
+                    pool.input_channels,
+                    self.alias_min_channels,
+                );
+        let masks = if geo.patch.padded && !aliasing {
+            let masks = axis_tap_masks(&geo.patch);
+            Some(masks).filter(|masks| mostly_interior(masks, taps, r))
+        } else {
+            None
+        };
+        let mut pad = None;
+        if geo.patch.padded && masks.is_none() {
+            let padding = pool.computed_padding(geo.input_shape.hw_dims());
+            let mut pads = vec![(0, 0); shape.len()];
+            for (ix, ax) in padding.iter().enumerate() {
+                pads[geo.input_shape.h_axis() + ix] = (ax.pad_before, ax.pad_after);
+            }
+            let padded_shape: TVec<usize> =
+                shape.iter().zip(&pads).map(|(&d, &(a, b))| d + a + b).collect();
+            pad = Some(Pad {
+                mode: PadMode::Constant(Tensor::zero_scalar_dt(dt)?.into_arc_tensor()),
+                pads,
+            });
+            let valid = PoolSpec { padding: PaddingSpec::Valid, ..pool.clone() };
+            let padded_dims: TVec<TDim> = padded_shape.iter().map(|d| d.to_dim()).collect();
+            geo = valid.compute_geo(&padded_dims)?.to_concrete(&padded_shape)?.into_owned();
+        }
+        ensure!(geo.output_shape.shape == output.shape);
+
+        let size_of_b = dt.size_of() as isize;
+        let c_stride = geo.input_shape.c_stride();
+        let n_byte_offsets: Vec<isize> =
+            geo.patch.centers_offsets().into_iter().map(|x| x * size_of_b).collect();
+        let k_byte_offsets: Vec<isize> = (0..pool.input_channels)
+            .flat_map(|ici| {
+                geo.patch
+                    .standard_layout_data_field
+                    .iter()
+                    .map(move |x| (x + (ici * c_stride) as isize) * size_of_b)
+            })
+            .collect();
+        ensure!(n_byte_offsets.len() == output.hw_dims().iter().product::<usize>());
+        ensure!(k_byte_offsets.len() == pool.input_channels * taps);
+        let axis_tap_masks = masks.unwrap_or_default();
+        let all = u64::MAX >> (64 - taps);
+        let axis_interior = axis_tap_masks
+            .iter()
+            .map(|axis| {
+                let start = axis.iter().position(|m| *m == all).unwrap_or(axis.len());
+                let end = axis.iter().rposition(|m| *m == all).map_or(start, |e| e + 1);
+                start..end.max(start)
+            })
+            .collect();
+        let params = LazyIm2colParams {
+            packer: self.packer.clone(),
+            n_byte_offsets,
+            k_byte_offsets,
+            taps,
+            axis_tap_masks,
+            axis_interior,
+        };
+        Ok(Some(ResolvedLazyIm2Col {
+            pad,
+            op: LazyIm2Col { params: Arc::new(params), group: 1, group_stride_bytes: 0 },
+        }))
+    }
+
+    fn eval_resolved(
+        &self,
+        ctx: &EvalContext,
+        mut inputs: TVec<TValue>,
+        resolved: Option<&ResolvedLazyIm2Col>,
+    ) -> TractResult<TVec<TValue>> {
+        if let Some(resolved) = resolved {
+            if let Some(pad) = &resolved.pad {
+                inputs = pad.eval(ctx, inputs)?;
+            }
+            resolved.op.eval(ctx, inputs)
+        } else {
+            self.eager.eval(ctx, inputs)
+        }
+    }
+
+    fn check_input(&self, inputs: &[TValue]) -> TractResult<()> {
+        ensure!(inputs.len() == 1);
+        ensure!(inputs[0].datum_type() == self.packer.dt && inputs[0].is_plain_ram());
+        Ok(())
+    }
+}
+
+impl Op for DynamicLazyIm2Col {
+    fn name(&self) -> StaticName {
+        "DynamicLazyIm2col".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for DynamicLazyIm2Col {
+    op_out_of_plan!();
+
+    fn state(&self, _ctx: &EvalContext) -> TractResult<Option<Box<dyn OpState>>> {
+        Ok(Some(Box::new(DynamicLazyIm2ColState::default())))
+    }
+
+    fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        self.check_input(&inputs)?;
+        let resolved = self.resolve(inputs[0].shape())?;
+        self.eval_resolved(ctx, inputs, resolved.as_ref())
+    }
+}
+
+impl OpState for DynamicLazyIm2ColState {
+    fn eval(
+        &mut self,
+        ctx: &EvalContext,
+        op: &dyn Op,
+        inputs: TVec<TValue>,
+    ) -> TractResult<TVec<TValue>> {
+        let op = op.downcast_ref::<DynamicLazyIm2Col>().context("DynamicLazyIm2col state")?;
+        op.check_input(&inputs)?;
+        let shape = inputs[0].shape();
+        if !self.last.as_ref().is_some_and(|(key, _)| key.as_slice() == shape) {
+            self.last = Some((shape.to_vec(), op.resolve(shape)?));
+        }
+        let resolved = self.last.as_ref().and_then(|(_, resolved)| resolved.as_ref());
+        op.eval_resolved(ctx, inputs, resolved)
+    }
+
+    fn reset_lanes(&mut self, _lanes: &[LaneId]) -> TractResult<()> {
+        Ok(())
+    }
+}
+
+impl TypedOp for DynamicLazyIm2Col {
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        ensure!(inputs.len() == 1 && inputs[0].datum_type == self.packer.dt);
+        let pool = &self.eager.pool_spec;
+        let output = pool.output_shape(&inputs[0].shape)?;
+        ensure!(output.n().is_none_or(|n| n.is_one()));
+        let k = pool.input_channels * pool.kernel_shape.iter().product::<usize>();
+        let mn = output.hw_dims().iter().cloned().product::<TDim>();
+        let exotic_fact = DynPackedExoticFact {
+            k: k.to_dim(),
+            mn,
+            packers: vec![Box::new(self.packer.clone()) as Box<dyn MMMInputFormat>],
+        };
+        Ok(tvec!(inputs[0].datum_type.fact([1, 1]).with_exotic_fact(exotic_fact)))
+    }
+
+    as_op!();
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LazyIm2colInput {
     tensor: TValue,
     im2col: Arc<LazyIm2colParams>,
     /// The largest of `im2col.k_byte_offsets`.
     k_max: isize,
+    /// A subset of `im2col.k_byte_offsets`, one offset per cache line of the input rows read
+    /// by a panel, in row order.
+    prefetch_offsets: Vec<isize>,
+    /// Number of panels ahead to prefetch the input rows read by a strided panel gather, zero
+    /// when panelling consecutive points or prefetch is off.
+    prefetch_panels: usize,
     /// Per-group base byte offset added to every gather. For group g this is
     /// `g * ci_per_group * c_stride * size_of(input)`. Zero for ungrouped convs.
     group_offset_bytes: isize,
@@ -281,11 +537,55 @@ impl LazyIm2colInput {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
             let ptr = ptr.wrapping_offset(self.im2col.n_byte_offsets[n as usize]);
             let k_range = k_range.start as usize..k_range.end as usize;
-            for k_offset in &self.im2col.k_byte_offsets[k_range] {
+            let offsets = &self.im2col.k_byte_offsets[k_range];
+            let (chunks, rest) = offsets.as_chunks::<4>();
+            for chunk in chunks {
+                let rows = [
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[0]) as *const u16
+                    ),
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[1]) as *const u16
+                    ),
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[2]) as *const u16
+                    ),
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[3]) as *const u16
+                    ),
+                ];
+                for row in &rows {
+                    writer.write_slice(&*(row.as_ptr() as *const [T; 8]));
+                }
+            }
+            for k_offset in rest {
                 let row = tract_linalg::pack::even_8_of_16_x16(
                     ptr.wrapping_offset(*k_offset) as *const u16
                 );
                 writer.write_slice(&*(row.as_ptr() as *const [T; 8]));
+            }
+        }
+    }
+
+    /// Prefetch the input rows read by the panel starting at point `mn_start`, when it is a
+    /// full interior panel whose every row address is inside the input.
+    fn prefetch_panel(&self, mn_start: usize) {
+        let r = self.im2col.packer.r;
+        let Some(mn_end) = mn_start.checked_add(r) else { return };
+        if mn_end > self.im2col.n_byte_offsets.len() {
+            return;
+        }
+        if !self.im2col.axis_tap_masks.is_empty() && !self.im2col.interior(mn_start..mn_end) {
+            return;
+        }
+        if !self.fits(mn_start as isize, 2) {
+            return;
+        }
+        let base_offset = self.group_offset_bytes + self.im2col.n_byte_offsets[mn_start];
+        unsafe {
+            let base = self.tensor.as_ptr_unchecked::<u8>().wrapping_offset(base_offset);
+            for &offset in &self.prefetch_offsets {
+                tract_linalg::pack::prefetch_l1(base.wrapping_offset(offset));
             }
         }
     }
@@ -644,15 +944,26 @@ impl LazyIm2colInput {
         let mn_range = mn_start as isize..mn_end as isize;
         let k_range = 0..k as isize;
         let packed = buffer.unwrap();
+        if self.prefetch_panels > 0 {
+            let target = mn_start + self.prefetch_panels * r;
+            if target + r <= self.im2col.n_byte_offsets.len() {
+                self.prefetch_panel(target);
+            }
+        }
+        // SAFETY: `packed` is the scratch panel sized by `scratch_panel_buffer_layout`, one
+        // panel of the packer for this `k`.
         if mn_range.len() == r && mn_start.is_multiple_of(r) {
-            let mut writer = self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T);
+            let mut writer =
+                unsafe { self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T) };
             self.write(&mut writer, k_range, mn_range);
         } else {
-            let mut writer = self.im2col.packer.write_with_k_outer(
-                packed as *mut T,
-                k_range.len(),
-                mn_range.len(),
-            );
+            let mut writer = unsafe {
+                self.im2col.packer.write_with_k_outer(
+                    packed as *mut T,
+                    k_range.len(),
+                    mn_range.len(),
+                )
+            };
             self.write(&mut writer, k_range, mn_range);
         }
         packed

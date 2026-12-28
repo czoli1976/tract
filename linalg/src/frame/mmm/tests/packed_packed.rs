@@ -382,7 +382,7 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
             }
         } else {
             let c = OutputStoreKer {
-                ptr: v.as_bytes_mut().as_mut_ptr(),
+                ptr: v.as_bytes_mut()?.as_mut_ptr(),
                 row_byte_stride: (item_size * self.ker.nr()) as isize,
                 col_byte_stride: item_size as isize,
                 item_size: ker_item_size(self.output_dt),
@@ -398,7 +398,9 @@ impl<K: MatMatMulKer> PackedPackedProblem<K> {
             non_linear_ops.extend(std::iter::repeat_n(add_mat_mul, self.products));
             non_linear_ops.push(FusedKerSpec::Store(c));
             non_linear_ops.push(FusedKerSpec::Done);
-            let err = self.ker.kernel(&non_linear_ops);
+            // SAFETY: kernel tests run only where the host offers the kernel's instruction set, over
+            // buffers they own and size for the tile.
+            let err = unsafe { self.ker.kernel(&non_linear_ops) };
             assert_eq!(err, 0);
         }
         Ok(v)

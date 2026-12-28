@@ -15,16 +15,16 @@ fn gelu_f32(c: &mut Criterion) {
     }
     group.bench_function("rust_scalar", |b| b.iter(|| rust_scalar(input)));
     group.bench_function("generic", |b| {
-        b.iter(|| tract_linalg::generic::gelu::generic_gelu_f32_4n::run(input, ()))
+        b.iter(|| unsafe { tract_linalg::generic::gelu::generic_gelu_f32_4n::run(input, ()) })
     });
     group.bench_function("linalg", |b| b.iter(|| linalg(input)));
     #[cfg(target_arch = "aarch64")]
     group.bench_function("linalg-asm-compose", |b| {
-        b.iter(|| tract_linalg::arm64::arm64simd_gelu_f32_4n::run(input, ()))
+        b.iter(|| unsafe { tract_linalg::arm64::arm64simd_gelu_f32_4n::run(input, ()) })
     });
     #[cfg(target_arch = "aarch64")]
     group.bench_function("linalg-asm-fused", |b| {
-        b.iter(|| tract_linalg::arm64::arm64simd_gelu_f32_4n_fused::run(input, ()))
+        b.iter(|| unsafe { tract_linalg::arm64::arm64simd_gelu_f32_4n_fused::run(input, ()) })
     });
 }
 
@@ -42,7 +42,7 @@ fn rust_scalar(input: &mut [f32]) {
 
 #[inline(never)]
 fn linalg(input: &mut [f32]) {
-    tract_linalg::routines::Func::Gelu.ew_f32().unwrap().run(input).unwrap();
+    tract_linalg::routines::Func::Gelu.ew_f32().unwrap().run(input);
 }
 
 criterion_group!(benches, gelu_f32);
