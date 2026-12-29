@@ -61,13 +61,16 @@ pub fn race_mmm_case(case: &MmmRaceCase, deadline: Instant) -> TractResult<Raced
     let compiled = kernel_named(&case.compiled)?;
     let compiled_pack = packing_for(compiled, case.a_strided)?;
     let compiled_ns = time_kernel(case, compiled, compiled_pack, false)?;
+    if Instant::now() >= deadline {
+        return Ok(Raced::Stop);
+    }
     let mut best_name = case.compiled.clone();
     let mut best_ns = compiled_ns;
     let mut winner = None;
 
     for ker in crate::MmmDispatch::native().runnable() {
         if Instant::now() >= deadline {
-            break;
+            return Ok(Raced::Stop);
         }
         let name = ker.name();
         if name == case.compiled {
@@ -100,12 +103,18 @@ pub fn race_mmm_case(case: &MmmRaceCase, deadline: Instant) -> TractResult<Raced
         }
     }
 
+    if Instant::now() >= deadline {
+        return Ok(Raced::Stop);
+    }
     if let Some((kernel, winner_ns)) = winner {
         let compiled_out = run_once(case, compiled, compiled_pack, false)?;
         let pack = packing_for(kernel_named(&kernel)?, case.a_strided)?;
         let pack_a = case.a_strided && !packing_is_strided(kernel_named(&kernel)?, pack);
         let other = run_once(case, kernel_named(&kernel)?, pack, pack_a)?;
         check_close(&compiled_out, &other)?;
+        if Instant::now() >= deadline {
+            return Ok(Raced::Stop);
+        }
         Ok(Raced::Done(RaceOutcome::Store { kernel, compiled_ns, winner_ns }))
     } else {
         Ok(Raced::Done(RaceOutcome::KeepCompiled { compiled_ns, best: best_name, best_ns }))
@@ -382,6 +391,32 @@ mod tests {
                 assert!(compiled_ns.is_finite() && winner_ns.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn a_deadline_during_the_baseline_is_not_a_completed_race() {
+        let Some(ker) = crate::MmmDispatch::native().preferred_kernel(
+            DatumType::F32,
+            Some(32),
+            Some(32),
+            Some(32),
+        ) else {
+            return;
+        };
+        let case = MmmRaceCase {
+            m: 32,
+            k: 32,
+            n: 32,
+            compiled: ker.name().to_string(),
+            a_strided: false,
+            m_axis: 0,
+            n_axis: 1,
+            fuse: Vec::new(),
+        };
+        assert_eq!(
+            race_mmm_case(&case, Instant::now() + Duration::from_millis(5)).unwrap(),
+            Raced::Stop
+        );
     }
 
     #[test]

@@ -445,7 +445,8 @@ fn format_f64(value: f64) -> String {
     format!("{value:?}")
 }
 
-/// One section a calibration wants to publish.
+/// One section a calibration wants to publish. An accepted empty MMM update
+/// removes its stored kernel, leaving the compiled selection in use.
 #[derive(Clone, Debug)]
 pub struct SectionUpdate {
     pub name: String,
@@ -500,7 +501,7 @@ pub fn apply(doc: &mut Parsed, update: &SectionUpdate) -> Result<(), LoadError> 
             values.insert(key.clone(), Some(*value));
         }
     }
-    let mut texts = if update.texts.is_empty() { previous_texts } else { BTreeMap::new() };
+    let mut texts = if update.texts.is_empty() && !mmm { previous_texts } else { BTreeMap::new() };
     for (key, value) in &update.texts {
         texts.insert(key.clone(), Some(value.clone()));
     }
@@ -667,6 +668,40 @@ mod tests {
         assert!(!known_section("mmm.f32.12544.16.96.t04"));
         assert!(!known_section("mmm.f32.12544.16.96.4"));
         assert!(!known_section("mmm.bf16.12544.16.96.t4"));
+    }
+
+    #[test]
+    fn a_completed_mmm_race_can_clear_a_stale_kernel() {
+        let (_, text) = sample();
+        let name = "mmm.f32.12544.16.96.t4";
+        let text = format!(
+            "{text}\n[{name}]\nkernel = old_kernel\nnote = keep\n[executor.rayon.4]\nlaunch_ns.hot = 10\n"
+        );
+        let mut parsed = parse(&text).unwrap();
+        let update = SectionUpdate {
+            name: name.to_string(),
+            rejected: false,
+            spread: None,
+            values: Vec::new(),
+            texts: Vec::new(),
+        };
+        apply(&mut parsed, &update).unwrap();
+        let roundtrip = parse(&render(&parsed)).unwrap();
+        assert!(
+            roundtrip.sections[0]
+                .body
+                .as_ref()
+                .unwrap()
+                .texts
+                .get("kernel")
+                .and_then(|v| v.as_ref())
+                .is_none()
+        );
+        assert_eq!(roundtrip.sections[0].unknown, vec![("note".into(), "keep".into())]);
+        assert_eq!(
+            roundtrip.sections[1].body.as_ref().unwrap().values["launch_ns.hot"],
+            Some(10.0)
+        );
     }
 
     #[test]

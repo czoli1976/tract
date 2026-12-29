@@ -118,6 +118,19 @@ fn calibrate_mmm_rayon(request: MmmCalibrateRequest) -> Result<CalibrateReport, 
                             case.compiled
                         ),
                     );
+                    if request.force
+                        && existing
+                            .as_ref()
+                            .is_some_and(|doc| doc.text(&section, "kernel").is_some())
+                    {
+                        updates.push(SectionUpdate {
+                            name: section,
+                            rejected: false,
+                            spread: None,
+                            values: Vec::new(),
+                            texts: Vec::new(),
+                        });
+                    }
                 }
                 Ok(Raced::Done(RaceOutcome::Store { kernel, compiled_ns, winner_ns })) => {
                     record(
