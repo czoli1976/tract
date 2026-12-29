@@ -1,7 +1,7 @@
 //! Live inputs for [`MachineId`](super::MachineId). Affinity, cgroup files, and
-//! the LLC knob are read on every call. Instruction-set detection and the
-//! hardware cache geometry stay on their process-lifetime probes: those values
-//! do not move for the life of the process.
+//! the LLC knob are read on every call. Linux also identifies the allowed
+//! processors and their per-core cache geometry. The shared ISA and cache
+//! probes remain process-lifetime values.
 
 use std::fs;
 use std::path::Path;
@@ -18,8 +18,14 @@ use super::identity::profiles_from_cpus;
 
 pub(crate) fn detect() -> Result<MachineId, DetectError> {
     let kernel = kernel_release().ok_or(DetectError::Kernel)?;
-    let (cpu, cpu_name) = cpu_id().ok_or(DetectError::Cpu)?;
-    let profiles = core_profiles().ok_or(DetectError::Topology)?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (cpu, cpu_name, profiles) = linux_cpu_and_profiles()?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let (cpu, cpu_name, profiles) = {
+        let (cpu, cpu_name) = cpu_id().ok_or(DetectError::Cpu)?;
+        let profiles = core_profiles().ok_or(DetectError::Topology)?;
+        (cpu, cpu_name, profiles)
+    };
     if profiles.is_empty() {
         return Err(DetectError::Topology);
     }
@@ -114,11 +120,6 @@ fn cpu_id() -> Option<(String, String)> {
     let ident = format!("family={family},subtype={subtype}");
     let name = sysctl_string("machdep.cpu.brand_string").unwrap_or_else(|| ident.clone());
     Some((ident, name))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn cpu_id() -> Option<(String, String)> {
-    cpu_ident_from(&fs::read_to_string("/proc/cpuinfo").ok()?)
 }
 
 #[cfg(not(any(
@@ -222,11 +223,49 @@ fn core_profiles() -> Option<Vec<CoreProfile>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn core_profiles() -> Option<Vec<CoreProfile>> {
-    let allowed = affinity()?;
-    let observed: Vec<CpuObs> = allowed.iter().copied().map(observe_cpu).collect();
+fn linux_cpu_and_profiles() -> Result<(String, String, Vec<CoreProfile>), DetectError> {
+    let allowed = affinity().ok_or(DetectError::Affinity)?;
+    let text = fs::read_to_string("/proc/cpuinfo").map_err(|_| DetectError::Cpu)?;
+    let (observed, classes): (Vec<_>, Vec<_>) = allowed.iter().copied().map(observe_cpu).unzip();
+    let (cpu, name) = allowed_cpu_identity(&text, &allowed, &classes).ok_or(DetectError::Cpu)?;
     let profiles = profiles_from_cpus(&observed, &allowed);
-    Some(profiles).filter(|p| !p.is_empty())
+    Ok((cpu, name, profiles))
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+fn allowed_cpu_identity(
+    text: &str,
+    allowed: &[usize],
+    classes: &[String],
+) -> Option<(String, String)> {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+    if allowed.is_empty() || allowed.len() != classes.len() {
+        return None;
+    }
+    let mut by_id = BTreeMap::new();
+    for block in text.split("\n\n") {
+        let id = block.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "processor").then(|| value.trim().parse::<usize>().ok()).flatten()
+        });
+        if let (Some(id), Some(ident)) = (id, cpu_ident_from(block)) {
+            by_id.insert(id, ident);
+        }
+    }
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut names = BTreeSet::new();
+    for (&id, class) in allowed.iter().zip(classes) {
+        let (ident, name) = by_id.get(&id)?;
+        *counts.entry(format!("{ident},{class}")).or_default() += 1;
+        names.insert(name.as_str());
+    }
+    let key = counts
+        .into_iter()
+        .map(|(class, count)| format!("{class}*{count}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    Some((format!("allowed={key}"), names.into_iter().collect::<Vec<_>>().join(" / ")))
 }
 
 #[cfg(not(any(
@@ -256,31 +295,47 @@ fn affinity() -> Option<Vec<usize>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn observe_cpu(id: usize) -> CpuObs {
+fn observe_cpu(id: usize) -> (CpuObs, String) {
     let base = format!("/sys/devices/system/cpu/cpu{id}");
     let core = read_u32(&format!("{base}/topology/core_id")).unwrap_or(id as u32);
     let package = read_u32(&format!("{base}/topology/physical_package_id")).unwrap_or(0);
     let capacity = read_u64(&format!("{base}/cpu_capacity")).unwrap_or(0);
     let smt =
         read_cpu_list(&format!("{base}/topology/thread_siblings_list")).unwrap_or_else(|| vec![id]);
-    let l2 = l2_shared(&base).unwrap_or_default();
-    CpuObs { id, package, core, capacity, smt, l2 }
+    let (l2, geometry) = cpu_cache_profile(&base);
+    let core_type = read_u32(&format!("{base}/topology/core_type")).unwrap_or(0);
+    let class = format!("capacity={capacity},type={core_type},{geometry}");
+    (CpuObs { id, package, core, capacity, smt, l2 }, class)
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn l2_shared(base: &str) -> Option<Vec<usize>> {
+fn cpu_cache_profile(base: &str) -> (Vec<usize>, String) {
+    let mut l2 = Vec::new();
+    let mut geometry = Vec::new();
     for index in 0..8 {
         let dir = format!("{base}/cache/index{index}");
         if !Path::new(&dir).exists() {
             break;
         }
-        let level = read_trim(&format!("{dir}/level"));
+        let Some(level) = read_u32(&format!("{dir}/level")) else { continue };
         let kind = read_trim(&format!("{dir}/type")).unwrap_or_default();
-        if level.as_deref() == Some("2") && (kind == "Data" || kind == "Unified") {
-            return read_cpu_list(&format!("{dir}/shared_cpu_list"));
+        if kind != "Data" && kind != "Unified" {
+            continue;
+        }
+        let size = read_trim(&format!("{dir}/size")).and_then(|s| parse_size(&s)).unwrap_or(0);
+        let ways = read_u32(&format!("{dir}/ways_of_associativity")).unwrap_or(0);
+        geometry.push((level, size, ways));
+        if level == 2 {
+            l2 = read_cpu_list(&format!("{dir}/shared_cpu_list")).unwrap_or_default();
         }
     }
-    None
+    geometry.sort_unstable();
+    let geometry = geometry
+        .into_iter()
+        .map(|(level, size, ways)| format!("l{level}={size}/{ways}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    (l2, geometry)
 }
 
 fn cgroup() -> Cgroup {
@@ -439,6 +494,33 @@ stepping : 1
         let (ident, name) = cpu_ident_from(x86).unwrap();
         assert_eq!(ident, "vendor=GenuineIntel,family=6,model=183,stepping=1");
         assert_eq!(name, "Example");
+    }
+
+    #[test]
+    fn allowed_core_identity_distinguishes_hybrid_classes_and_ignores_numbering() {
+        let cpu = |id, part| {
+            format!(
+                "processor : {id}\nCPU implementer : 0x41\nCPU part : {part}\nCPU variant : 0x0\nCPU revision : 1\n"
+            )
+        };
+        let text = format!("{}\n{}\n{}", cpu(0, "0xd87"), cpu(5, "0xd85"), cpu(6, "0xd85"));
+        let little = "capacity=718,type=0,l2=524288/8".to_string();
+        let big = "capacity=997,type=0,l2=2097152/8".to_string();
+        let a = allowed_cpu_identity(&text, &[0], &[little]).unwrap();
+        let b = allowed_cpu_identity(&text, &[5], std::slice::from_ref(&big)).unwrap();
+        let c = allowed_cpu_identity(&text, &[6], std::slice::from_ref(&big)).unwrap();
+        assert_ne!(a.0, b.0);
+        assert_eq!(b, c);
+        let changed =
+            allowed_cpu_identity(&text, &[5], &["capacity=997,type=0,l2=524288/8".into()]).unwrap();
+        assert_ne!(b.0, changed.0);
+        let pair = allowed_cpu_identity(&text, &[5, 6], &[big.clone(), big.clone()]).unwrap();
+        assert_eq!(
+            pair,
+            allowed_cpu_identity(&text, &[6, 5], &[big.clone(), big.clone()]).unwrap()
+        );
+        assert_ne!(pair.0, b.0);
+        assert!(allowed_cpu_identity(&text, &[100], &[big]).is_none());
     }
 
     #[test]
