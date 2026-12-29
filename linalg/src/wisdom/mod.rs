@@ -43,6 +43,7 @@ pub use identity::Cgroup;
 pub use identity::CoreProfile;
 pub use identity::DetectError;
 pub use identity::MachineId;
+pub use mmm::with_mmm_wisdom_snapshot;
 pub use mmm_calibrate::MMM_CALIBRATE_BUDGET;
 pub use mmm_calibrate::MmmCalibrateRequest;
 pub use mmm_calibrate::calibrate_mmm;

@@ -183,9 +183,11 @@ impl TypedModel {
     }
 
     pub fn into_optimized(mut self) -> TractResult<TypedModel> {
-        self.declutter()?;
-        self.optimize()?;
-        Ok(self)
+        tract_linalg::wisdom::with_mmm_wisdom_snapshot(|| {
+            self.declutter()?;
+            self.optimize()?;
+            Ok(self)
+        })
     }
     #[cfg(not(all(debug_assertions, feature = "paranoid_assertions")))]
     #[inline]
@@ -293,6 +295,10 @@ impl TypedModel {
     /// Translate the graph to locally optimized operators (LIR or MIR ops), after the layout planner has chosen which
     /// regions run NHWC, by minimum cut when the CPU has an NHWC depthwise kernel.
     pub fn optimize(&mut self) -> TractResult<()> {
+        tract_linalg::wisdom::with_mmm_wisdom_snapshot(|| self.optimize_inner())
+    }
+
+    fn optimize_inner(&mut self) -> TractResult<()> {
         crate::ops::einsum::ocr_pruned_ffn::rewrite_cpu(self)?;
         use crate::optim::cnn_layout::CnnLayout;
         let layout = if tract_linalg::routines::DEPTHWISE_C_F32.best_here().is_some() {

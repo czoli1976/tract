@@ -4,9 +4,13 @@
 //! stored leaves the compiled pick. A stored name that this query cannot run
 //! does the same.
 
+use std::cell::OnceCell;
+use std::cell::RefCell;
+
 use tract_data::prelude::DatumType;
 
 use super::enabled;
+use super::file::Wisdom;
 use super::file::load;
 use super::format::mmm_section_name;
 use super::identity::MachineId;
@@ -14,6 +18,28 @@ use crate::WeightType;
 use crate::mmm::Query;
 use crate::mmm::Suitable;
 use crate::multithread::current_executor_threads;
+
+thread_local! {
+    static SNAPSHOT: RefCell<Option<OnceCell<Option<Wisdom>>>> = const { RefCell::new(None) };
+}
+
+/// Share a lazily loaded MMM wisdom snapshot, including a miss, for the duration
+/// of one synchronous optimization. Scope it to the graph rather than the process
+/// so later optimizations observe changes to the file and machine identity.
+pub fn with_mmm_wisdom_snapshot<R>(f: impl FnOnce() -> R) -> R {
+    if SNAPSHOT.with(|cell| cell.borrow().is_some()) {
+        return f();
+    }
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            SNAPSHOT.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    SNAPSHOT.with(|cell| *cell.borrow_mut() = Some(OnceCell::new()));
+    let _scope = Scope;
+    f()
+}
 
 pub(crate) fn preferred_index(
     accumulator: DatumType,
@@ -34,15 +60,29 @@ fn stored_kernel(accumulator: DatumType, query: &Query) -> Option<String> {
     };
     let threads = current_executor_threads();
     let section = mmm_section_name(datum, m, k, n, threads)?;
+    SNAPSHOT.with(|cell| {
+        let snapshot = cell.borrow();
+        if let Some(snapshot) = snapshot.as_ref() {
+            snapshot
+                .get_or_init(load_snapshot)
+                .as_ref()?
+                .text(&section, "kernel")
+                .map(str::to_string)
+        } else {
+            load_snapshot()?.text(&section, "kernel").map(str::to_string)
+        }
+    })
+}
+
+fn load_snapshot() -> Option<Wisdom> {
     let id = MachineId::detect().ok()?;
-    let doc = match load(&id) {
-        Ok(doc) => doc?,
+    match load(&id) {
+        Ok(doc) => doc,
         Err(err) => {
             log::debug!("wisdom file was not used: {err}");
-            return None;
+            None
         }
-    };
-    doc.text(&section, "kernel").map(str::to_string)
+    }
 }
 
 fn plain_datum(accumulator: DatumType, query: &Query) -> Option<&'static str> {
@@ -125,6 +165,28 @@ mod tests {
     fn scoped<T>(values: &[(&str, &str)], body: impl FnOnce() -> T) -> T {
         let scope = KnobScope::for_tests(values.iter().copied()).unwrap();
         scope.enter(body)
+    }
+
+    #[test]
+    fn a_snapshot_caches_hits_and_misses_only_during_optimization() {
+        let root = temp_dir();
+        scoped(&[("TRACT_WISDOM_DIR", root.to_str().unwrap())], || {
+            let query = Query::plain(DatumType::F32, Some(16), Some(32), Some(16));
+            let get = || super::stored_kernel(DatumType::F32, &query);
+            let threads = crate::multithread::current_executor_threads();
+            super::with_mmm_wisdom_snapshot(|| {
+                assert_eq!(get(), None);
+                write_kernel("f32", 16, 32, 16, threads, "first_kernel");
+                super::with_mmm_wisdom_snapshot(|| assert_eq!(get(), None));
+            });
+            super::with_mmm_wisdom_snapshot(|| {
+                assert_eq!(get().as_deref(), Some("first_kernel"));
+                write_kernel("f32", 16, 32, 16, threads, "second_kernel");
+                assert_eq!(get().as_deref(), Some("first_kernel"));
+            });
+            assert_eq!(get().as_deref(), Some("second_kernel"));
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
