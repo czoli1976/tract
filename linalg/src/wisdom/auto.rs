@@ -33,19 +33,26 @@ const MACHINE_KEYS: &[&str] = &["stream_ns_per_byte.l2", "stream_ns_per_byte.llc
 const EXECUTOR_KEYS: &[&str] =
     &["launch_ns.hot", "launch_ns.cold", "stream_ns_per_byte.dram", "scaling"];
 
-/// Sections this pool should try. A missing file tries both. One usable measure
-/// keeps the whole section. A rejection is retried only when `recalibrate` is set.
+/// Sections this pool should try. A missing file tries both; otherwise missing
+/// applicable fields are retried. A rejection is retried only when `recalibrate` is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AutoPlan {
     pub measure_machine: bool,
     pub measure_executor: bool,
 }
 
-pub(crate) fn auto_plan(doc: Option<&Wisdom>, threads: usize, recalibrate: bool) -> AutoPlan {
+pub(crate) fn auto_plan(
+    doc: Option<&Wisdom>,
+    threads: usize,
+    recalibrate: bool,
+    llc_known: bool,
+) -> AutoPlan {
     let executor = format!("executor.rayon.{threads}");
+    let machine_keys = if llc_known { MACHINE_KEYS } else { &MACHINE_KEYS[..1] };
+    let executor_keys = if threads > 1 { EXECUTOR_KEYS } else { &EXECUTOR_KEYS[..3] };
     AutoPlan {
-        measure_machine: needs_attempt(doc, MACHINE, MACHINE_KEYS, recalibrate),
-        measure_executor: needs_attempt(doc, &executor, EXECUTOR_KEYS, recalibrate),
+        measure_machine: needs_attempt(doc, MACHINE, machine_keys, recalibrate),
+        measure_executor: needs_attempt(doc, &executor, executor_keys, recalibrate),
     }
 }
 
@@ -59,7 +66,7 @@ fn needs_attempt(doc: Option<&Wisdom>, section: &str, keys: &[&str], recalibrate
     if doc.section_rejected(section) {
         return false;
     }
-    !keys.iter().any(|key| doc.measure(section, key).is_some())
+    keys.iter().any(|key| doc.measure(section, key).is_none())
 }
 
 static ATTEMPTS: LazyLock<Mutex<HashSet<(String, String)>>> =
@@ -106,7 +113,7 @@ pub(crate) fn consider_auto_rayon_with_power(threads: usize, power: Power) {
     let epoch =
         loaded.as_ref().map(|doc| doc.epoch.clone()).unwrap_or_else(|| EPOCH_ZERO.to_string());
     let recalibrate = crate::knobs::TRACT_WISDOM_RECALIBRATE.get();
-    let plan = auto_plan(loaded.as_ref(), threads, recalibrate);
+    let plan = auto_plan(loaded.as_ref(), threads, recalibrate, crate::cache::cache_info().l3 > 0);
     let executor = format!("executor.rayon.{threads}");
     let measure_machine = plan.measure_machine && claim_attempt(&epoch, MACHINE);
     let measure_executor = plan.measure_executor && claim_attempt(&epoch, &executor);
@@ -163,30 +170,38 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_file_plans_both_sections_and_one_measure_keeps_the_section() {
+    fn a_missing_or_partial_section_is_retried_until_complete() {
         assert_eq!(
-            auto_plan(None, 4, false),
+            auto_plan(None, 4, false, true),
             super::AutoPlan { measure_machine: true, measure_executor: true }
         );
         let root = temp_dir();
         scoped(&[("TRACT_WISDOM_DIR", root.to_str().unwrap())], || {
             write_section("machine.params", &[("stream_ns_per_byte.l2", 0.2)]);
             let doc = load(&MachineId::detect().unwrap()).unwrap().unwrap();
-            let plan = auto_plan(Some(&doc), 4, false);
-            assert!(!plan.measure_machine);
+            let plan = auto_plan(Some(&doc), 4, false, true);
+            assert!(plan.measure_machine);
             assert!(plan.measure_executor);
+            assert!(!auto_plan(Some(&doc), 4, false, false).measure_machine);
+            write_section("machine.params", &[("stream_ns_per_byte.llc", 0.3)]);
             write_section("executor.rayon.4", &[("launch_ns.hot", 40.0)]);
             let doc = load(&MachineId::detect().unwrap()).unwrap().unwrap();
+            assert!(auto_plan(Some(&doc), 4, false, true).measure_executor);
+            write_section(
+                "executor.rayon.4",
+                &[("launch_ns.cold", 80.0), ("stream_ns_per_byte.dram", 0.5), ("scaling", 2.0)],
+            );
+            let doc = load(&MachineId::detect().unwrap()).unwrap().unwrap();
             assert_eq!(
-                auto_plan(Some(&doc), 4, false),
+                auto_plan(Some(&doc), 4, false, true),
                 super::AutoPlan { measure_machine: false, measure_executor: false }
             );
             assert_eq!(
-                auto_plan(Some(&doc), 8, false),
+                auto_plan(Some(&doc), 8, false, true),
                 super::AutoPlan { measure_machine: false, measure_executor: true }
             );
             assert_eq!(
-                auto_plan(Some(&doc), 4, true),
+                auto_plan(Some(&doc), 4, true, true),
                 super::AutoPlan { measure_machine: true, measure_executor: true }
             );
         });
@@ -201,11 +216,11 @@ mod tests {
             write_rejected("executor.rayon.2");
             let doc = load(&MachineId::detect().unwrap()).unwrap().unwrap();
             assert_eq!(
-                auto_plan(Some(&doc), 2, false),
+                auto_plan(Some(&doc), 2, false, true),
                 super::AutoPlan { measure_machine: false, measure_executor: false }
             );
             assert_eq!(
-                auto_plan(Some(&doc), 2, true),
+                auto_plan(Some(&doc), 2, true, true),
                 super::AutoPlan { measure_machine: true, measure_executor: true }
             );
         });
@@ -273,8 +288,19 @@ mod tests {
             scoped(
                 &[("TRACT_WISDOM_DIR", root.to_str().unwrap()), ("TRACT_WISDOM_AUTO", "true")],
                 || {
-                    write_section("machine.params", &[("stream_ns_per_byte.l2", 0.2)]);
-                    write_section("executor.rayon.3", &[("launch_ns.cold", 80.0)]);
+                    write_section(
+                        "machine.params",
+                        &[("stream_ns_per_byte.l2", 0.2), ("stream_ns_per_byte.llc", 0.3)],
+                    );
+                    write_section(
+                        "executor.rayon.3",
+                        &[
+                            ("launch_ns.hot", 40.0),
+                            ("launch_ns.cold", 80.0),
+                            ("stream_ns_per_byte.dram", 0.5),
+                            ("scaling", 2.0),
+                        ],
+                    );
                     consider_auto_rayon_with_power(3, Power::Battery);
                     assert!(claim_attempt(EPOCH_ZERO, "machine.params"));
                     assert!(claim_attempt(EPOCH_ZERO, "executor.rayon.3"));

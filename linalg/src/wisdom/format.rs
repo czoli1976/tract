@@ -494,8 +494,12 @@ pub fn apply(doc: &mut Parsed, update: &SectionUpdate) -> Result<(), LoadError> 
         .map(|body| body.texts.clone())
         .unwrap_or_default();
     let insert_at = doc.sections.iter().position(|section| section.name == update.name);
+    let mut values = previous
+        .and_then(|section| section.body.as_ref())
+        .filter(|body| !body.rejected && !update.rejected)
+        .map(|body| body.values.clone())
+        .unwrap_or_default();
     doc.sections.retain(|section| section.name != update.name);
-    let mut values = BTreeMap::new();
     for (key, value) in &update.values {
         if MEASURES.contains(&key.as_str()) {
             values.insert(key.clone(), Some(*value));
@@ -668,6 +672,27 @@ mod tests {
         assert!(!known_section("mmm.f32.12544.16.96.t04"));
         assert!(!known_section("mmm.f32.12544.16.96.4"));
         assert!(!known_section("mmm.bf16.12544.16.96.t4"));
+    }
+
+    #[test]
+    fn a_partial_measure_update_keeps_other_accepted_fields() {
+        let (_, text) = sample();
+        let text = format!("{text}\n[executor.rayon.4]\nlaunch_ns.hot = 40\n");
+        let mut parsed = parse(&text).unwrap();
+        apply(
+            &mut parsed,
+            &SectionUpdate {
+                name: "executor.rayon.4".into(),
+                rejected: false,
+                spread: None,
+                values: vec![("launch_ns.cold".into(), 80.0)],
+                texts: Vec::new(),
+            },
+        )
+        .unwrap();
+        let body = parsed.sections[0].body.as_ref().unwrap();
+        assert_eq!(body.values["launch_ns.hot"], Some(40.0));
+        assert_eq!(body.values["launch_ns.cold"], Some(80.0));
     }
 
     #[test]

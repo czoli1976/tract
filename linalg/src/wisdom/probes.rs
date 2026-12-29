@@ -516,8 +516,8 @@ pub(crate) fn commit_updates(
 }
 
 #[cfg(feature = "multithread-mm")]
-fn usable(doc: &Wisdom, section: &str, keys: &[&str]) -> bool {
-    keys.iter().any(|key| doc.measure(section, key).is_some())
+fn needs_measure(doc: Option<&Wisdom>, section: &str, key: &str, force: bool) -> bool {
+    force || doc.and_then(|doc| doc.measure(section, key)).is_none()
 }
 
 #[cfg(feature = "multithread-mm")]
@@ -586,17 +586,19 @@ fn calibrate_rayon(request: CalibrateRequest) -> Result<CalibrateReport, ProbeEr
 
     if request.include_machine {
         let mut machine_values = Vec::new();
-        let machine_kept = existing.as_ref().is_some_and(|doc| {
-            !request.force
-                && usable(
-                    doc,
-                    "machine.params",
-                    &["stream_ns_per_byte.l2", "stream_ns_per_byte.llc"],
-                )
-        });
-        if machine_kept {
-            notes.push(note("machine.params", "", None, "kept"));
-        } else {
+        let measure_l2 = needs_measure(
+            existing.as_ref(),
+            "machine.params",
+            "stream_ns_per_byte.l2",
+            request.force,
+        );
+        let measure_llc = needs_measure(
+            existing.as_ref(),
+            "machine.params",
+            "stream_ns_per_byte.llc",
+            request.force,
+        );
+        if measure_l2 {
             budget(&started, request.budget)?;
             let l2 = cache_bytes(|c| c.l2);
             peak_bytes = peak_bytes.max(l2.min(64 * 1024 * 1024) as usize);
@@ -610,6 +612,10 @@ fn calibrate_rayon(request: CalibrateRequest) -> Result<CalibrateReport, ProbeEr
                 "stream_ns_per_byte.l2",
                 l2_sample,
             );
+        } else {
+            notes.push(note("machine.params", "stream_ns_per_byte.l2", None, "kept"));
+        }
+        if measure_llc {
             let llc = cache_bytes(|c| c.l3);
             if llc == 0 {
                 notes.push(note("machine.params", "stream_ns_per_byte.llc", None, "llc unknown"));
@@ -627,6 +633,8 @@ fn calibrate_rayon(request: CalibrateRequest) -> Result<CalibrateReport, ProbeEr
                     llc_sample,
                 );
             }
+        } else {
+            notes.push(note("machine.params", "stream_ns_per_byte.llc", None, "kept"));
         }
         if !machine_values.is_empty() {
             updates.push(section_update("machine.params", &machine_values, &[]));
@@ -635,73 +643,83 @@ fn calibrate_rayon(request: CalibrateRequest) -> Result<CalibrateReport, ProbeEr
 
     for threads in &request.widths {
         let section = rayon_section(*threads);
-        if existing.as_ref().is_some_and(|doc| {
-            !request.force
-                && usable(
-                    doc,
-                    &section,
-                    &["launch_ns.hot", "launch_ns.cold", "stream_ns_per_byte.dram", "scaling"],
-                )
-        }) {
-            notes.push(note(&section, "", None, "kept"));
-            continue;
-        }
-        budget(&started, request.budget)?;
-        let Some((hot, cold)) = sample_launch(*threads, request.repeats, request.hot_regions)
-        else {
-            return Err(ProbeError::NoPool);
-        };
-        budget(&started, request.budget)?;
+        let needed = |key| needs_measure(existing.as_ref(), &section, key, request.force);
+        let hot_needed = needed("launch_ns.hot");
+        let cold_needed = needed("launch_ns.cold");
         let mut values = Vec::new();
-        push_accepted(
-            &mut values,
-            &mut notes,
-            &section,
-            "launch_ns.hot",
-            accepted_sample(&hot, LAUNCH_MIN_NS, LAUNCH_MAX_NS),
-        );
-        push_accepted(
-            &mut values,
-            &mut notes,
-            &section,
-            "launch_ns.cold",
-            accepted_sample(&cold, LAUNCH_MIN_NS, LAUNCH_MAX_NS),
-        );
-        budget(&started, request.budget)?;
+        if hot_needed || cold_needed {
+            budget(&started, request.budget)?;
+            let Some((hot, cold)) = sample_launch(*threads, request.repeats, request.hot_regions)
+            else {
+                return Err(ProbeError::NoPool);
+            };
+            budget(&started, request.budget)?;
+            for (key, measure, samples) in
+                [("launch_ns.hot", hot_needed, hot), ("launch_ns.cold", cold_needed, cold)]
+            {
+                if measure {
+                    push_accepted(
+                        &mut values,
+                        &mut notes,
+                        &section,
+                        key,
+                        accepted_sample(&samples, LAUNCH_MIN_NS, LAUNCH_MAX_NS),
+                    );
+                } else {
+                    notes.push(note(&section, key, None, "kept"));
+                }
+            }
+        } else {
+            notes.push(note(&section, "launch_ns.hot", None, "kept"));
+            notes.push(note(&section, "launch_ns.cold", None, "kept"));
+        }
         if *threads < 2 {
             notes.push(note(&section, "scaling", None, "one thread"));
-        } else {
+        } else if needed("scaling") {
+            budget(&started, request.budget)?;
             let scaling = sample_scaling(*threads, request.repeats)
                 .and_then(|samples| accepted_scaling(&samples, *threads));
             budget(&started, request.budget)?;
             push_accepted(&mut values, &mut notes, &section, "scaling", scaling);
-        }
-        budget(&started, request.budget)?;
-        let l2 = cache_bytes(|c| c.l2);
-        let llc = cache_bytes(|c| c.l3);
-        let cache_bytes_n = if l2 >= 8192 { l2 / 2 } else { 256 * 1024 };
-        let big = if llc > 0 {
-            (llc.saturating_mul(4)).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
         } else {
-            32 * 1024 * 1024
-        };
-        peak_bytes = peak_bytes.max(big.min(64 * 1024 * 1024) as usize);
-        let cache = sample_stream(*threads, cache_bytes_n, request.repeats)
-            .and_then(|s| accepted_stream(&s));
-        budget(&started, request.budget)?;
-        let large = sample_stream(*threads, big, request.repeats).and_then(|s| accepted_stream(&s));
-        budget(&started, request.budget)?;
-        match (cache, large) {
-            (Some(cache), Some(large)) if dram_from_pair(cache, large).is_some() => {
-                push_accepted(
-                    &mut values,
-                    &mut notes,
+            notes.push(note(&section, "scaling", None, "kept"));
+        }
+        if needed("stream_ns_per_byte.dram") {
+            budget(&started, request.budget)?;
+            let l2 = cache_bytes(|c| c.l2);
+            let llc = cache_bytes(|c| c.l3);
+            let cache_bytes_n = if l2 >= 8192 { l2 / 2 } else { 256 * 1024 };
+            let big = if llc > 0 {
+                (llc.saturating_mul(4)).clamp(8 * 1024 * 1024, 64 * 1024 * 1024)
+            } else {
+                32 * 1024 * 1024
+            };
+            peak_bytes = peak_bytes.max(big.min(64 * 1024 * 1024) as usize);
+            let cache = sample_stream(*threads, cache_bytes_n, request.repeats)
+                .and_then(|s| accepted_stream(&s));
+            budget(&started, request.budget)?;
+            let large =
+                sample_stream(*threads, big, request.repeats).and_then(|s| accepted_stream(&s));
+            budget(&started, request.budget)?;
+            match (cache, large) {
+                (Some(cache), Some(large)) if dram_from_pair(cache, large).is_some() => {
+                    push_accepted(
+                        &mut values,
+                        &mut notes,
+                        &section,
+                        "stream_ns_per_byte.dram",
+                        Some(large),
+                    );
+                }
+                _ => notes.push(note(
                     &section,
                     "stream_ns_per_byte.dram",
-                    Some(large),
-                );
+                    None,
+                    "no cache transition",
+                )),
             }
-            _ => notes.push(note(&section, "stream_ns_per_byte.dram", None, "no cache transition")),
+        } else {
+            notes.push(note(&section, "stream_ns_per_byte.dram", None, "kept"));
         }
         if !values.is_empty() {
             updates.push(section_update(&section, &values, &[]));

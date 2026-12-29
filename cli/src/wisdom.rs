@@ -50,7 +50,7 @@ struct CalibrateArgs {
     /// Executor to measure. This build can measure `rayon` only.
     #[arg(long, default_value = "rayon", value_parser = ["rayon", "spin"])]
     executor: String,
-    /// Replace a section that already has a usable measure.
+    /// Retry fields and matmul kernels that already have an accepted result.
     #[arg(long, action = clap::ArgAction::SetTrue)]
     force: bool,
     /// Race fused matmul kernels from this model. A kernel is stored only when
