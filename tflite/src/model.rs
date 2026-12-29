@@ -83,10 +83,12 @@ impl Framework<TfliteProtoModel, TypedModel> for Tflite {
         mut target: TypedModel,
     ) -> TractResult<TypedModel> {
         let root = proto.root();
-        let main = &root.subgraphs().context("No subgraphs in Tflite model")?.get(0);
+        let subgraphs = root.subgraphs().context("No subgraphs in Tflite model")?;
+        ensure!(!subgraphs.is_empty(), "No subgraphs in Tflite model");
+        let main = &subgraphs.get(0);
         let mut mapping = HashMap::new();
         for input in main.inputs().context("No inputs in Tflite model")? {
-            if !flat_tensor_uses_per_axis_q(main, input) {
+            if !flat_tensor_uses_per_axis_q(main, input)? {
                 let (fact, name) = flat_tensor_to_tract_fact(&root, main, input)?;
                 let it = target.add_source(name, fact)?;
                 mapping.insert(input, it);
@@ -94,6 +96,9 @@ impl Framework<TfliteProtoModel, TypedModel> for Tflite {
         }
         for op in main.operators().context("No operators in Tflite model")? {
             for input in op.inputs().context("No input in Tflite  operator")? {
+                if input == crate::tensors::OMITTED_TENSOR {
+                    continue;
+                }
                 if let Entry::Vacant(slot) = mapping.entry(input) {
                     let (fact, name) = flat_tensor_to_tract_fact(&root, main, input)?;
                     let value = fact.konst.with_context(|| format!("Error in TF file for operator {op:?}. No prior computation nor constant for input {input}"))?;
@@ -109,8 +114,8 @@ impl Framework<TfliteProtoModel, TypedModel> for Tflite {
             .outputs()
             .context("No outputs in Tflite model")?
             .iter()
-            .map(|o| mapping[&o])
-            .collect();
+            .map(|o| mapping.get(&o).copied().with_context(|| format!("No value for output {o}")))
+            .collect::<TractResult<_>>()?;
         target.select_output_outlets(&outputs)?;
         Ok(target)
     }

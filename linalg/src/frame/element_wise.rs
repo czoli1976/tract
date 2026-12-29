@@ -1,16 +1,14 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
-use tract_data::TractResult;
-
 use crate::LADatum;
 
 use super::element_wise_helper::map_slice_with_alignment;
 
 // An element-wise kernel from a `run` body. A leading arch ident is for bodies that are
-// inline arch asm or intrinsics, which will not even compile elsewhere: those builds get a
-// signature-matched panic stub instead, so the kernel struct exists everywhere.
-/// Declare an element-wise routine whose body is written here: the kernel, its registry descriptor
+// inline arch asm or intrinsics, which will not even compile elsewhere: only builds of that
+// arch emit the kernel and its tests, and the others file its routine as metadata alone.
+/// Declare an element-wise routine whose body is written here: the kernel, its registry submission
 /// and its accuracy tests, from one statement. `func` says which cell of the registry it fills and
 /// which tests it answers to; `param` marks a kernel taking a scalar of its own type; `isa` says
 /// which machines may run it, and therefore which may test it; `boost` is for a kernel that must
@@ -33,25 +31,27 @@ macro_rules! routine_ew_rust {
     (@ $arch:ident, $built:meta; $ti:ident, $ker:ident, $nr:expr, $alignment_items:expr,
      $run:item, func($f:ident), param $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         paste! {
-            routine_ew_rust!(@@ $arch, $built; $ti, $ker, $nr, $alignment_items, $ti, $run, $f,
-                [<$ti:upper Param>] $(, isa($($isa),+))? $(, boost($boost))?);
+            routine_ew_rust!(@@ $arch, $built; $ti, $ker, $nr, $alignment_items, $ti, $run, $f
+                $(, isa($($isa),+))? $(, boost($boost))?);
         }
     };
     (@ $arch:ident, $built:meta; $ti:ident, $ker:ident, $nr:expr, $alignment_items:expr,
      $run:item, func($f:ident) $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         paste! {
-            routine_ew_rust!(@@ $arch, $built; $ti, $ker, $nr, $alignment_items, (), $run, $f,
-                [<$ti:upper>] $(, isa($($isa),+))? $(, boost($boost))?);
+            routine_ew_rust!(@@ $arch, $built; $ti, $ker, $nr, $alignment_items, (), $run, $f
+                $(, isa($($isa),+))? $(, boost($boost))?);
         }
     };
 
     (@@ $arch:ident, $built:meta; $ti:ident, $ker:ident, $nr:expr, $alignment_items:expr,
-     $params:ty, $run:item, $f:ident, $factory:ident
+     $params:ty, $run:item, $f:ident
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         ew_kernel!(@ $built; $ti, $ker, $nr, $alignment_items, $params, $run);
         paste! {
-            submit_routine!($arch; $factory, $f, $ker $(, isa($($isa),+))? $(, boost($boost))?);
-            #[cfg(test)]
+            submit_routine!($arch; [<$f:snake:upper _ $ti:upper>], stringify!($ker),
+                $crate::routines::factory_of::<$ker, $ti, $params>
+                $(, isa($($isa),+))? $(, boost($boost))?);
+            #[cfg(all(test, $built))]
             mod [<test_ $ker:snake>] {
                 use super::*;
                 crate::[<$f:snake _frame_tests>]!(
@@ -77,12 +77,6 @@ macro_rules! ew_kernel {
     (@ $built:meta; $ti:ident, $func:ident, $nr:expr, $alignment_items:expr, $params:ty, $run:item) => {
         #[cfg($built)]
         ew_kernel!($ti, $func, $nr, $alignment_items, $params, $run);
-        #[cfg(not($built))]
-        ew_kernel!($ti, $func, $nr, $alignment_items, $params,
-            fn run(_vec: &mut [$ti], _params: $params) {
-                panic!(concat!(stringify!($func), ": kernel not built for this target"))
-            }
-        );
     };
 
     ($ti: ident, $func: ident, $nr: expr, $alignment_items: expr, $params: ty, $run: item) => {
@@ -90,6 +84,14 @@ macro_rules! ew_kernel {
             #[derive(Copy, Clone, Debug)]
             #[allow(non_camel_case_types)]
             pub struct $func;
+
+            const _: () = {
+                #[allow(unused_imports)]
+                use crate::frame::element_wise::ElementWiseKer;
+                impl $func {
+                    $run
+                }
+            };
 
             impl crate::frame::element_wise::ElementWiseKer<$ti, $params> for $func {
                 #[inline(always)]
@@ -104,7 +106,10 @@ macro_rules! ew_kernel {
                 fn alignment_items() -> usize {
                     $alignment_items
                 }
-                $run
+                #[inline(always)]
+                unsafe fn run(vec: &mut [$ti], params: $params) {
+                    $func::run(vec, params)
+                }
             }
         }
     };
@@ -128,7 +133,7 @@ macro_rules! ew_kernel {
 /// The param arm converts the f16-side param into the f32 kernel's param via
 /// `$pname => $pconv` (e.g. `f16, alpha => alpha.to_f32()`), computed once per call.
 /// Declare an element-wise routine whose body round-trips through an f32 kernel: the kernel, its
-/// registry descriptor and its accuracy tests, from one statement. The arguments after the
+/// registry submission and its accuracy tests, from one statement. The arguments after the
 /// alignment are the round-trip's -- scratch length, scratch alignment, the two conversions and
 /// the f32 kernel to reuse -- and `param` names the f16 parameter and how it converts.
 macro_rules! routine_ew_via_f32 {
@@ -147,27 +152,30 @@ macro_rules! routine_ew_via_f32 {
     (@ $arch:ident, $built:meta; $ker:ident, $nr:expr, $alignment_items:expr, $chunk:expr,
      $scratch_align:literal, $cvt_in:path, $cvt_out:path, $f32_kernel:ty, func($f:ident),
      param($pname:ident => $pconv:expr) $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        #[cfg($built)]
         ew_kernel_via_f32!($ker, $nr, $alignment_items, $chunk, $scratch_align,
             $cvt_in, $cvt_out, $f32_kernel, f16, $pname => $pconv);
-        routine_ew_via_f32!(@@ $arch, $built; $ker, $f, F16Param
+        routine_ew_via_f32!(@@ $arch, $built; $ker, $f, f16
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
 
     (@ $arch:ident, $built:meta; $ker:ident, $nr:expr, $alignment_items:expr, $chunk:expr,
      $scratch_align:literal, $cvt_in:path, $cvt_out:path, $f32_kernel:ty, func($f:ident)
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        #[cfg($built)]
         ew_kernel_via_f32!($ker, $nr, $alignment_items, $chunk, $scratch_align,
             $cvt_in, $cvt_out, $f32_kernel);
-        routine_ew_via_f32!(@@ $arch, $built; $ker, $f, F16
+        routine_ew_via_f32!(@@ $arch, $built; $ker, $f, ()
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
 
-    (@@ $arch:ident, $built:meta; $ker:ident, $f:ident, $factory:ident
+    (@@ $arch:ident, $built:meta; $ker:ident, $f:ident, $params:ty
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
-        submit_routine!($arch; $factory, $f, $ker
-            $(, isa($($isa),+))? $(, boost($boost))?, round_trip(true));
         paste! {
-            #[cfg(test)]
+            submit_routine!($arch; [<$f:snake:upper _F16>], stringify!($ker),
+                $crate::routines::factory_of::<$ker, f16, $params>
+                $(, isa($($isa),+))? $(, boost($boost))?, round_trip(true));
+            #[cfg(all(test, $built))]
             mod [<test_ $ker:snake>] {
                 use super::*;
                 crate::[<$f:snake _frame_tests>]!(
@@ -221,7 +229,11 @@ macro_rules! ew_kernel_via_f32 {
                 while i < buf.len() {
                     let n = ($chunk).min(buf.len() - i);
                     unsafe { $cvt_in(&buf[i..i + n], &mut s[..n]) };
-                    <$f32_kernel>::run(&mut s[..n], f32_params);
+                    // SAFETY: this kernel is registered for an instruction set covering the f32 one
+                    // it wraps, and chunks are multiples of nr in the aligned scratch.
+                    unsafe {
+                        crate::frame::element_wise::run_ew::<$f32_kernel, f32, _>(&mut s[..n], f32_params)
+                    };
                     unsafe { $cvt_out(&s[..n], &mut buf[i..i + n]) };
                     i += n;
                 }
@@ -230,11 +242,10 @@ macro_rules! ew_kernel_via_f32 {
     };
 }
 
-// An element-wise kernel whose body is an asm extern. A leading arch ident emits that extern
-// only in builds carrying the arch's instructions, replaced elsewhere by a bail stub of the
-// same signature, so the module links everywhere.
+// An element-wise kernel whose body is an asm extern, emitted with its tests only in builds
+// carrying the arch's instructions; the others file its routine as metadata alone.
 
-/// Declare an element-wise routine: the kernel, the registry descriptor, and the accuracy tests,
+/// Declare an element-wise routine: the kernel, the registry submission, and the accuracy tests,
 /// from one statement. The leading architecture ident is the one every kernel-declaration macro
 /// takes, omitted for generic Rust; `isa` names what the architecture must offer beyond
 /// itself.
@@ -257,9 +268,10 @@ macro_rules! routine_ew_extern {
      $nr:expr, $alignment_items:expr $(, isa($($isa:ident),+))?) => {
         ew_kernel_extern!($arch; $ti, $ker, $nr, $alignment_items);
         paste! {
-            submit_routine!($arch; [<$ti:upper>], $func, $ker $(, isa($($isa),+))?);
+            submit_routine!($arch; [<$func:snake:upper _ $ti:upper>], stringify!($ker),
+                $crate::routines::factory_of::<$ker, $ti, ()> $(, isa($($isa),+))?);
         }
-        #[cfg(test)]
+        #[cfg(all(test, $built))]
         paste! {
             mod [<test_ $ker:snake>] {
                 use super::*;
@@ -285,19 +297,14 @@ macro_rules! ew_kernel_extern {
 
     (@ $built:meta; $ti:ident, $func:ident, $nr:expr, $alignment_items:expr) => {
         paste! {
+            #[cfg($built)]
             mod [<sys_ $func>] {
                 #[allow(unused_imports)]
                 use tract_data::prelude::f16;
 
-                #[cfg($built)]
                 extern_kernel!(fn $func(ptr: *mut $ti, count: usize) -> ());
-
-                #[cfg(not($built))]
-                #[allow(dead_code)]
-                pub unsafe fn $func(_ptr: *mut $ti, _count: usize) {
-                    panic!(concat!(stringify!($func), ": activation kernel not built for this target"))
-                }
             }
+            #[cfg($built)]
             ew_kernel!($ti, $func, $nr, $alignment_items, (),
                 #[inline(never)]
                 fn run(buf: &mut [$ti], _params: ()) {
@@ -315,15 +322,15 @@ where
     T: Copy + Debug + PartialEq + Send + Sync,
 {
     fn name(&self) -> &'static str;
-    fn run(&self, vec: &mut [T]) -> TractResult<()> {
+    fn run(&self, vec: &mut [T]) {
         self.run_with_params(vec, Params::default())
     }
-    fn run_with_params(&self, vec: &mut [T], params: Params) -> TractResult<()>;
+    fn run_with_params(&self, vec: &mut [T], params: Params);
 }
 
 dyn_clone::clone_trait_object!(<T, Params> ElementWise<T, Params> where T: Copy, Params: Copy);
 
-#[derive(Debug, Clone, new)]
+#[derive(Debug, Clone)]
 pub struct ElementWiseImpl<K, T, Params = ()>
 where
     T: LADatum,
@@ -331,6 +338,21 @@ where
     K: ElementWiseKer<T, Params> + Clone,
 {
     phantom: PhantomData<(K, T, Params)>,
+}
+
+impl<K, T, Params> ElementWiseImpl<K, T, Params>
+where
+    T: LADatum,
+    Params: Copy + Send + Sync + Debug + 'static + Default,
+    K: ElementWiseKer<T, Params> + Clone,
+{
+    /// A runner over the kernel `K`.
+    ///
+    /// # Safety
+    /// The host CPU must support the instruction set `K` is registered for.
+    pub unsafe fn new() -> Self {
+        ElementWiseImpl { phantom: PhantomData }
+    }
 }
 
 impl<K, T, Params> ElementWise<T, Params> for ElementWiseImpl<K, T, Params>
@@ -342,9 +364,31 @@ where
     fn name(&self) -> &'static str {
         K::name()
     }
-    fn run_with_params(&self, vec: &mut [T], params: Params) -> TractResult<()> {
-        map_slice_with_alignment(vec, |data| K::run(data, params), K::nr(), K::alignment_bytes())
+    fn run_with_params(&self, vec: &mut [T], params: Params) {
+        // SAFETY: `new` is unsafe, its caller vouched for the instruction set, and the helper
+        // hands the kernel nr-sized aligned slices.
+        map_slice_with_alignment(
+            vec,
+            |data| unsafe { K::run(data, params) },
+            K::nr(),
+            K::alignment_bytes(),
+        )
     }
+}
+
+/// Run the kernel `K` through its trait, whatever inherent items share its name.
+///
+/// # Safety
+/// As `ElementWiseKer::run`.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) unsafe fn run_ew<K, T, Params>(vec: &mut [T], params: Params)
+where
+    K: ElementWiseKer<T, Params>,
+    T: LADatum,
+    Params: Copy + Send + Sync + Debug + 'static + Default,
+{
+    unsafe { K::run(vec, params) }
 }
 
 pub trait ElementWiseKer<T, Params = ()>:
@@ -359,9 +403,14 @@ where
     }
     fn alignment_items() -> usize;
     fn nr() -> usize;
-    fn run(vec: &mut [T], params: Params);
-    fn ew() -> Box<dyn ElementWise<T, Params>> {
-        Box::new(ElementWiseImpl::<Self, T, Params>::new())
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for, and `vec`
+    /// must be a multiple of `nr()` items aligned to `alignment_bytes()`.
+    unsafe fn run(vec: &mut [T], params: Params);
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for.
+    unsafe fn ew() -> Box<dyn ElementWise<T, Params>> {
+        Box::new(unsafe { ElementWiseImpl::<Self, T, Params>::new() })
     }
 }
 
@@ -411,7 +460,8 @@ pub mod test {
         crate::setup_test_logger();
         let values = invariant_sweep::<T>();
         let mut found = values.clone();
-        K::ew().run(&mut found).unwrap();
+        // SAFETY: these tests run only where the host offers the kernel's instruction set.
+        unsafe { K::ew() }.run(&mut found);
         for (x, y) in values.iter().zip(found.iter()) {
             proptest::prop_assert!(
                 invariant(*x, *y),
@@ -443,14 +493,15 @@ pub mod test {
         Params: Copy + Send + Sync + Debug + 'static + Default,
     {
         crate::setup_test_logger();
-        let op = ElementWiseImpl::<K, T, Params>::new();
+        // SAFETY: these tests run only where the host offers the kernel's instruction set.
+        let op = unsafe { ElementWiseImpl::<K, T, Params>::new() };
         let mut values = values.to_vec();
         while values.len() < K::nr() {
             values.push(T::zero());
         }
         let expected = values.iter().copied().map(reference).collect::<Vec<_>>();
         let mut found = values;
-        op.run_with_params(&mut found, params).unwrap();
+        op.run_with_params(&mut found, params);
         tensor1(&found)
             .close_enough(&tensor1(&expected), true)
             .map_err(|e| TestCaseError::fail(e.root_cause().to_string()))?;

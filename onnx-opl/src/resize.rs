@@ -133,13 +133,7 @@ impl Resize {
     /// left out keep their input length.
     pub fn resized_axes(&self, rank: usize) -> TractResult<TVec<usize>> {
         let Some(axes) = &self.axes else { return Ok((0..rank).collect()) };
-        axes.iter()
-            .map(|a| {
-                let a = if *a < 0 { a + rank as i64 } else { *a };
-                ensure!((0..rank as i64).contains(&a), "Resize axes {axes:?} out of rank {rank}");
-                Ok(a as usize)
-            })
-            .collect()
+        axes.iter().map(|&a| resolve_axis(a, rank)).collect()
     }
 
     pub fn compute_output_shape<D: DimLike>(
@@ -408,18 +402,21 @@ impl EvalOp for Resize {
         let input = inputs.remove(0).into_tensor();
         let input = input.cast_to::<f32>()?;
         let mut shape: TVec<usize> = input.shape().into();
-        let mut data: Vec<f32> = input.try_as_plain_ram()?.as_slice::<f32>()?.to_vec();
+        let source = input.try_as_plain_ram()?.as_slice::<f32>()?;
+        let mut data: Option<Vec<f32>> = None;
         for (axis, scale) in scales.into_iter().enumerate() {
             let (len_in, len_out) = (shape[axis], output_shape[axis]);
             if len_in == len_out && scale == 1.0 && !tf_crop {
                 continue;
             }
             let plan = self.plan_axis(scale, len_in, len_out, roi[axis]);
-            let mut resampled = vec![0f32; data.len() / len_in * len_out];
-            resample_axis(&data, &shape, axis, &plan, self.extrapolation_value(), &mut resampled);
-            data = resampled;
+            let src = data.as_deref().unwrap_or(source);
+            let mut resampled = vec![0f32; src.len() / len_in * len_out];
+            resample_axis(src, &shape, axis, &plan, self.extrapolation_value(), &mut resampled);
+            data = Some(resampled);
             shape[axis] = len_out;
         }
+        let data = data.unwrap_or_else(|| source.to_vec());
         let out = tract_ndarray::ArrayD::from_shape_vec(&*shape, data)?.into_tensor();
         let out =
             if out.datum_type() == input_dt { out } else { out.cast_to_dt(input_dt)?.into_owned() };

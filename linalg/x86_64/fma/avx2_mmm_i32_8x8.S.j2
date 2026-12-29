@@ -73,14 +73,7 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 .cfi_def_cfa_offset 64
 {% endif %}
 
-    stmxcsr     [rsp + 4]
-{% if msvc %}
-    mov         rax, 1FC0h
-{% else %}
-    mov         rax, 0x1FC0
-{% endif %}
-    mov         [rsp], eax
-    ldmxcsr     [rsp]
+{% include "mxcsr_enter.j2" %}
 
 {% include "dispatcher.j2" %}
 
@@ -117,57 +110,40 @@ avx2_mmm_i32_8x8_{{suffix}} proc
     jmp             {{L}}non_linear_loop
 
 {{L}}main_loop_packed_packed_i8i8:
-    vmovq           xmm8, qword ptr [rax]
-    vpmovsxbw       ymm8, xmm8                     // promote byte to i32x8
+    // PackedI8K4 layout: per K=4 block, 32 bytes of A (lane m = A[m, 4kb..4kb+3])
+    // and 32 bytes of B (lane n = B[n, 4kb..4kb+3]). Each i32 lane is split into
+    // its even and odd k bytes, sign-extended to i16, so that VPMADDWD sums two
+    // products per lane. It is exact: 2 * 128 * 128 is far from the i32 limit.
+    // B is split four columns at a time, then each column is splat by a shuffle.
 
-    vpbroadcastb    ymm9, byte ptr [rbx]           // broadcast 1 byte from B
-    vpbroadcastb    ymm10, byte ptr [rbx + 1]      // broadcast 1 byte from B
-    vpbroadcastb    ymm11, byte ptr [rbx + 2]      // broadcast 1 byte from B
-    vpbroadcastb    ymm12, byte ptr [rbx + 3]      // broadcast 1 byte from B
-    vpmovsxbw       ymm9, xmm9                     // promote byte to i32x8
-    vpmovsxbw       ymm10, xmm10                   // promote byte to i32x8
-    vpmovsxbw       ymm11, xmm11                   // promote byte to i32x8
-    vpmovsxbw       ymm12, xmm12                   // promote byte to i32x8
+    add             rcx,    3
+    shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
 
-    vpmullw         ymm9, ymm9, ymm8
-    vpmullw         ymm10, ymm10, ymm8
-    vpmullw         ymm11, ymm11, ymm8
-    vpmullw         ymm12, ymm12, ymm8
-    vpmovsxwd       ymm9, xmm9                     // promote byte to i32x8
-    vpmovsxwd       ymm10, xmm10                   // promote byte to i32x8
-    vpmovsxwd       ymm11, xmm11                   // promote byte to i32x8
-    vpmovsxwd       ymm12, xmm12                   // promote byte to i32x8
-    vpaddd          ymm0, ymm0, ymm9
-    vpaddd          ymm1, ymm1, ymm10
-    vpaddd          ymm2, ymm2, ymm11
-    vpaddd          ymm3, ymm3, ymm12
+{{L}}loop_4k_i8i8:
+    vmovdqu         ymm9,   ymmword ptr [rax]
+    vpsllw          ymm8,   ymm9,   8
+    vpsraw          ymm8,   ymm8,   8              // A[m], k = 0, 2
+    vpsraw          ymm9,   ymm9,   8              // A[m], k = 1, 3
 
-    vpbroadcastb    ymm9, byte ptr [rbx + 4]
-    vpbroadcastb    ymm10, byte ptr [rbx + 5]
-    vpbroadcastb    ymm11, byte ptr [rbx + 6]
-    vpbroadcastb    ymm12, byte ptr [rbx + 7]
-    vpmovsxbw       ymm9, xmm9
-    vpmovsxbw       ymm10, xmm10
-    vpmovsxbw       ymm11, xmm11
-    vpmovsxbw       ymm12, xmm12
+    {% for half in range(0, 2) %}
+    vbroadcasti128  ymm11,  xmmword ptr [rbx + {{half}} * 16]
+    vpsllw          ymm10,  ymm11,  8
+    vpsraw          ymm10,  ymm10,  8              // B[n], k = 0, 2
+    vpsraw          ymm11,  ymm11,  8              // B[n], k = 1, 3
+    {% for n in range(0, 4) %}
+    vpshufd         ymm12,  ymm10,  {{n * 85}}
+    vpshufd         ymm13,  ymm11,  {{n * 85}}
+    vpmaddwd        ymm12,  ymm12,  ymm8
+    vpmaddwd        ymm13,  ymm13,  ymm9
+    vpaddd          ymm{{half * 4 + n}}, ymm{{half * 4 + n}}, ymm12
+    vpaddd          ymm{{half * 4 + n}}, ymm{{half * 4 + n}}, ymm13
+    {% endfor %}
+    {% endfor %}
 
-    vpmullw         ymm9, ymm9, ymm8
-    vpmullw         ymm10, ymm10, ymm8
-    vpmullw         ymm11, ymm11, ymm8
-    vpmullw         ymm12, ymm12, ymm8
-    vpmovsxwd       ymm9, xmm9                     // promote byte to i32x8
-    vpmovsxwd       ymm10, xmm10                   // promote byte to i32x8
-    vpmovsxwd       ymm11, xmm11                   // promote byte to i32x8
-    vpmovsxwd       ymm12, xmm12                   // promote byte to i32x8
-    vpaddd          ymm4, ymm4, ymm9
-    vpaddd          ymm5, ymm5, ymm10
-    vpaddd          ymm6, ymm6, ymm11
-    vpaddd          ymm7, ymm7, ymm12
-
-    add             rbx,    8
-    add             rax,    8
+    add             rax,    32
+    add             rbx,    32
     dec             rcx
-    jnz             {{L}}main_loop_packed_packed_i8i8
+    jnz             {{L}}loop_4k_i8i8
 
     jmp             {{L}}non_linear_loop
 
@@ -212,10 +188,10 @@ avx2_mmm_i32_8x8_{{suffix}} proc
                 mov al, [ r8 ]
                 add r8, rsi
                 movsx eax, al
-                pinsrd xmm10, eax, {{lane}}
+                vpinsrd xmm{{10 + half}}, xmm{{10 + half}}, eax, {{lane}}
             {% endfor %}
-            vperm2f128  ymm10,   ymm10,   ymm10,  1
         {% endfor %}
+        vinserti128 ymm10, ymm10, xmm11, 1
         vpaddd ymm{{col}}, ymm{{col}}, ymm10
         add r10, rbx
     {% endfor %}
@@ -226,15 +202,14 @@ avx2_mmm_i32_8x8_{{suffix}} proc
 
     mov     eax,    0
 {% for i in range(0, 4) %}
-    pinsrd  xmm14, eax, {{i}}
+    vpinsrd xmm14, xmm14, eax, {{i}}
     add     eax,    esi
 {% endfor %}
-    vpermq          ymm14, ymm14, 78 // 0b01001110
 {% for i in range(0, 4) %}
-    pinsrd  xmm14, eax, {{i}}
+    vpinsrd xmm15, xmm15, eax, {{i}}
     add     eax,    esi
 {% endfor %}
-    vpermq          ymm14, ymm14, 78 // 0b01001110
+    vinserti128     ymm14, ymm14, xmm15, 1
 
 
 {% if msvc %}
@@ -282,16 +257,16 @@ i128_shuffle dd              0, 4
     vbroadcastss    ymm8, dword ptr [rdi + 24] // multi
 
     mov             rax, 1
-    movq            xmm9, rax
+    vmovq           xmm9, rax
     vpbroadcastq    ymm9, xmm9              // ymm9 <- 1
 
     mov             rax, [ rdi + 8 ]        // xmm10 <- shift + 31
     add             rax, 31
-    movq            xmm10, rax
+    vmovq           xmm10, rax
     vpbroadcastq    ymm10, xmm10
 
     mov             rax, 1
-    movq            xmm11, rax
+    vmovq           xmm11, rax
     vpsubq          ymm12, ymm10, ymm9      // shift+31 - 1
     vpsllq          ymm11, ymm9, xmm12      // ymm11 <- 1 << (shift + 31 - 1)
 
@@ -486,7 +461,7 @@ i128_shuffle dd              0, 4
 
 {{L}}q_shl:
     mov             eax, [ rdi + 8 ]        // xmm10 <- -shift (8 times)
-    movd            xmm10, eax
+    vmovd           xmm10, eax
     vpbroadcastd    ymm10, xmm10
 
 {% for i in range(0, 8) %}
@@ -498,18 +473,18 @@ i128_shuffle dd              0, 4
     mov             r8, [ rdi + 16 ]        // policy
 
     mov             eax, 1
-    movd            xmm9, eax
+    vmovd           xmm9, eax
     vpbroadcastd    ymm9, xmm9              // ymm9 <- 1u32 (8 times)
 
     mov             eax, [ rdi + 8 ]        // xmm10 <- shift (8 times)
-    movd            xmm10, eax
+    vmovd           xmm10, eax
     vpbroadcastd    ymm10, xmm10
 
     mov             ebx, 1
     mov             cl, al
     sub             cl, 1                  // rcx <- shift -1
     sal             ebx, cl                // rbx <- (1 << (shift - 1))
-    movd            xmm11, ebx
+    vmovd           xmm11, ebx
     vpbroadcastd    ymm11, xmm11            // ymm11 <- "half"
 
     vpxor           ymm12, ymm12, ymm12     // ymm12 <- zeroes
@@ -601,13 +576,13 @@ i128_shuffle dd              0, 4
     {% for col in range(0, 8) %}
         mov r10, r8
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         byte ptr [r10], bl
             add         r10, rsi
         {% endfor %}
         vperm2f128  ymm{{col}},   ymm{{col}},   ymm{{col}},  1
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         byte ptr [r10], bl
             add         r10, rsi
         {% endfor %}
@@ -617,16 +592,17 @@ i128_shuffle dd              0, 4
     jmp     {{L}}non_linear_loop
 
 {{L}}store_strides_i32:
+{% include "i32_8x8_store.j2" %}
     {% for col in range(0, 8) %}
         mov r10,    r8
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         dword ptr [r10], ebx
             add         r10, rsi
         {% endfor %}
         vperm2f128  ymm{{col}},   ymm{{col}},   ymm{{col}},  1
         {% for row in range(0, 4) %}
-            extractps   ebx, xmm{{col}}, {{row}}
+            vextractps  ebx, xmm{{col}}, {{row}}
             mov         dword ptr [r10], ebx
             add         r10, rsi
         {% endfor %}
@@ -636,7 +612,8 @@ i128_shuffle dd              0, 4
     jmp     {{L}}non_linear_loop
 
 {{L}}return:
-    ldmxcsr     [rsp + 4]
+    vzeroupper
+{% include "mxcsr_leave.j2" %}
     add         rsp, 8
 
     pop r15

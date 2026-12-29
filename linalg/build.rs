@@ -63,6 +63,18 @@ fn assembler_supports_sme() -> bool {
         .is_ok()
 }
 
+// Probe whether the assembler also encodes FEAT_SME_F16F16 (non-widening `fmopa za.h`). Kept apart
+// from `assembler_supports_sme` so a toolchain with base SME still builds the f32 kernels.
+fn assembler_supports_sme_f16f16() -> bool {
+    cc::Build::new()
+        .file("arm64/sme/dummy_sme_f16f16.S")
+        .cargo_metadata(false)
+        .cargo_warnings(false)
+        .warnings(false)
+        .try_compile("tract_sme_f16f16_probe")
+        .is_ok()
+}
+
 // Probe whether the target assembler can encode FEAT_DotProd `sdot` (the
 // indexed int8 form used by arm64simd_mmm_i32_8x8_dot). Old binutils — notably
 // the Debian stretch aarch64 cross-toolchain in CI — predate FEAT_DotProd and
@@ -338,6 +350,8 @@ fn main() {
     // `tract_sme` is set below only when both include_sme() and the assembler
     // SME probe succeed; declare it so rustc's unexpected-cfg lint stays quiet.
     println!("cargo:rustc-check-cfg=cfg(tract_sme)");
+    // Set below when the assembler also encodes FEAT_SME_F16F16.
+    println!("cargo:rustc-check-cfg=cfg(tract_sme_f16f16)");
     // Set below only when include_sve() and the SVE compiler probe both pass.
     println!("cargo:rustc-check-cfg=cfg(tract_sve)");
     // Set below only when, in addition, the SVE f16 kernels find an accepted
@@ -483,7 +497,7 @@ fn main() {
             //
             // The templates stay in x86_64/fma/ (alongside dispatcher.j2 and the
             // other partials they include) so the jinja env can resolve its includes.
-            if assembler_supports_avx512vnni() {
+            if !use_masm() && assembler_supports_avx512vnni() {
                 let tmpl = path::Path::new("x86_64/fma/avx512vnni_mmm_i32_8x8.S.j2");
                 let out = out_dir.join(format!("avx512vnni_mmm_i32_8x8_{suffix}.S"));
                 preprocess_file(tmpl, &out, &[], &suffix, false);
@@ -572,10 +586,14 @@ fn main() {
             // it includes) so the env can resolve its includes. The
             // `tract_arm64_dotprod` cfg gates the matching Rust extern + dispatch.
             if assembler_supports_dotprod() {
-                let tmpl = path::Path::new("arm64/arm64simd/arm64simd_mmm_i32_8x8_dot.S.j2");
-                let out = out_dir.join(format!("arm64simd_mmm_i32_8x8_dot_{suffix}.S"));
-                preprocess_file(tmpl, &out, &[], &suffix, false);
-                arm64_cc().file(&out).compile("arm64simd_dot");
+                let mut build = arm64_cc();
+                for name in ["arm64simd_mmm_i32_8x8_dot", "arm64simd_mmm_i32_64x1_dot"] {
+                    let tmpl = format!("arm64/arm64simd/{name}.S.j2");
+                    let out = out_dir.join(format!("{name}_{suffix}.S"));
+                    preprocess_file(&tmpl, &out, &[], &suffix, false);
+                    build.file(&out);
+                }
+                build.compile("arm64simd_dot");
                 println!("cargo:rustc-cfg=tract_arm64_dotprod");
             }
             let arm64_bf16 = assembler_supports_arm64_bf16();
@@ -598,8 +616,14 @@ fn main() {
             }
             if include_sme() && assembler_supports_sme() {
                 let files = preprocess_files("arm64/sme", &[], &suffix, false);
-                cc::Build::new().files(files).compile("sme");
+                let (f16_files, base_files): (Vec<_>, Vec<_>) =
+                    files.into_iter().partition(|f| f.to_string_lossy().contains("_f16_"));
+                cc::Build::new().files(base_files).compile("sme");
                 println!("cargo:rustc-cfg=tract_sme");
+                if assembler_supports_sme_f16f16() {
+                    cc::Build::new().files(f16_files).compile("sme_f16f16");
+                    println!("cargo:rustc-cfg=tract_sme_f16f16");
+                }
             }
             if include_sve() && compiler_supports_sve() {
                 println!("cargo:rerun-if-changed=arm64/sve");

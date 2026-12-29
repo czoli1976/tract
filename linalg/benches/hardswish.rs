@@ -13,7 +13,7 @@ fn hardswish_f32(c: &mut Criterion) {
     group.bench_function("linalg", |b| b.iter(|| linalg32(input)));
     #[cfg(target_arch = "aarch64")]
     group.bench_function("linalg-asm", |b| {
-        b.iter(|| tract_linalg::arm64::arm64simd_hardswish_f32_8n::run(input, ()))
+        b.iter(|| unsafe { tract_linalg::arm64::arm64simd_hardswish_f32_8n::run(input, ()) })
     });
 }
 
@@ -28,7 +28,7 @@ fn rust_f32(input: &mut [f32]) {
 
 #[inline(never)]
 fn linalg32(input: &mut [f32]) {
-    tract_linalg::routines::Func::Hardswish.ew_f32().unwrap().run(input).unwrap();
+    tract_linalg::routines::HARDSWISH_F32.ew().run(input);
 }
 
 criterion_group!(benches, hardswish_f32);

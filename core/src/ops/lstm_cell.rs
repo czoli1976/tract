@@ -1,6 +1,6 @@
 use crate::internal::*;
 use tract_linalg::element_wise::ElementWise;
-use tract_linalg::routines::Func;
+use tract_linalg::routines::{SIGMOID_F16, SIGMOID_F32, TANH_F16, TANH_F32};
 
 /// Fused LSTM cell epilogue.
 ///
@@ -47,12 +47,8 @@ impl EvalOp for LstmEpilogue {
         // in whichever float type actually arrives — reading an f16 buffer as
         // f32 would walk off the end of the allocation.
         match inputs[0].datum_type().unquantized() {
-            DatumType::F32 => {
-                self.eval_t::<f32>(inputs, Func::Sigmoid.ew_f32()?, Func::Tanh.ew_f32()?)
-            }
-            DatumType::F16 => {
-                self.eval_t::<f16>(inputs, Func::Sigmoid.ew_f16()?, Func::Tanh.ew_f16()?)
-            }
+            DatumType::F32 => self.eval_t::<f32>(inputs, SIGMOID_F32.ew(), TANH_F32.ew()),
+            DatumType::F16 => self.eval_t::<f16>(inputs, SIGMOID_F16.ew(), TANH_F16.ew()),
             dt => bail!("LstmEpilogue only supports f32 and f16 preactivations, got {dt:?}"),
         }
     }
@@ -87,27 +83,46 @@ impl LstmEpilogue {
         {
             let hs = unsafe { ht.as_slice_mut_unchecked::<T>() };
             let cs = unsafe { ct.as_slice_mut_unchecked::<T>() };
-            for r in 0..rows {
-                let pb = r * 4 * h;
-                let cb = r * h;
-                let row = &mut pre[pb..pb + 4 * h];
-                // gate order i,o,f,c: sigmoid the i,o,f block, tanh the c block
-                sigmoid.run(&mut row[0..3 * h])?;
-                tanh.run(&mut row[3 * h..4 * h])?;
-                // Ct = ft*c_prev + it*cc  (it=row[j], ot=row[h+j], ft=row[2h+j], cc=row[3h+j])
-                for j in 0..h {
-                    cs[cb + j] = row[2 * h + j] * cp[cb + j] + row[j] * row[3 * h + j];
-                }
-                // Ht = ot * tanh(Ct): stage tanh(Ct) in hs, then scale by ot
-                hs[cb..cb + h].copy_from_slice(&cs[cb..cb + h]);
-                tanh.run(&mut hs[cb..cb + h])?;
-                for j in 0..h {
-                    hs[cb + j] = hs[cb + j] * row[h + j];
-                }
-            }
+            lstm_cell_rows(h, rows, pre, cp, hs, cs, &*sigmoid, &*tanh)?;
         }
         Ok(tvec!(ht.into_tvalue(), ct.into_tvalue()))
     }
+}
+
+/// The LSTM cell over `rows` rows: `pre` holds each row's `4*h` gate pre-activations in ONNX
+/// order i, o, f, c and is overwritten by the activated gates; `h_out` and `c_out` receive
+/// `Ht` and `Ct` from `c_prev`. Shared by [`LstmEpilogue`] and `LstmSeq`, so both run the same
+/// arithmetic in the same order.
+#[allow(clippy::too_many_arguments)]
+pub fn lstm_cell_rows<T>(
+    h: usize,
+    rows: usize,
+    pre: &mut [T],
+    c_prev: &[T],
+    h_out: &mut [T],
+    c_out: &mut [T],
+    sigmoid: &dyn ElementWise<T>,
+    tanh: &dyn ElementWise<T>,
+) -> TractResult<()>
+where
+    T: Datum + Copy + std::ops::Mul<Output = T> + std::ops::Add<Output = T>,
+{
+    for r in 0..rows {
+        let pb = r * 4 * h;
+        let cb = r * h;
+        let row = &mut pre[pb..pb + 4 * h];
+        sigmoid.run(&mut row[0..3 * h]);
+        tanh.run(&mut row[3 * h..4 * h]);
+        for j in 0..h {
+            c_out[cb + j] = row[2 * h + j] * c_prev[cb + j] + row[j] * row[3 * h + j];
+        }
+        h_out[cb..cb + h].copy_from_slice(&c_out[cb..cb + h]);
+        tanh.run(&mut h_out[cb..cb + h]);
+        for j in 0..h {
+            h_out[cb + j] = h_out[cb + j] * row[h + j];
+        }
+    }
+    Ok(())
 }
 
 impl TypedOp for LstmEpilogue {

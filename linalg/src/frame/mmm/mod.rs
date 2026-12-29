@@ -276,19 +276,9 @@ impl<K: MatMatMulKer> MatMatMul for K {
             if n == 1 && self.nr() == 1 {
                 run_with_scratch_space_vec(self, m, scratch, non_linear)
             } else {
-                // k drives the cache-block size (0 if no product → max block).
-                let k = scratch.matmul_k;
                 #[cfg(target_arch = "riscv64")]
-                crate::riscv64::refresh_tlb_before_matmul(m * n * k);
-                run_with_scratch_space_2d(
-                    self,
-                    m,
-                    n,
-                    k,
-                    scratch.prefer_col_outer,
-                    scratch,
-                    non_linear,
-                )
+                crate::riscv64::refresh_tlb_before_matmul(m * n * scratch.matmul_k);
+                run_with_scratch_space_2d(self, m, n, scratch.prefer_col_outer, scratch, non_linear)
             }
         }
     }
@@ -311,8 +301,8 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
                 TractResult::Ok(())
             }),
             #[cfg(feature = "multithread-mm")]
-            Executor::MultiThread(pool) => chunked_dispatch_rayon(
-                Some(&pool),
+            executor => chunked_dispatch(
+                dispatch_pool(&executor),
                 m.divceil(ker.mr()),
                 1,
                 ker.mr(),
@@ -322,32 +312,7 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
                 // and on a single column of panels there are none: each chunk
                 // covers a disjoint band of A, and the one B panel every chunk
                 // re-reads is a vector.
-                0,
-                0,
-                m.saturating_mul(k),
-                |ia_start, ia_end, _, _, _| {
-                    scratch.run_in_tls_scope(|scratch, tls| {
-                        for ia in ia_start..ia_end {
-                            scratch.run_one_tile(ker, non_linear, tls, ia, 0)?;
-                        }
-                        TractResult::Ok(())
-                    })
-                },
-            ),
-            #[cfg(feature = "multithread-mm")]
-            Executor::RayonGlobal => chunked_dispatch_rayon(
-                None,
-                m.divceil(ker.mr()),
-                1,
-                ker.mr(),
-                ker.nr(),
-                // A footprint of zero, which asks the chunk gate for the full
-                // slack. The gate exists to price the re-reads extra chunks cost,
-                // and on a single column of panels there are none: each chunk
-                // covers a disjoint band of A, and the one B panel every chunk
-                // re-reads is a vector.
-                0,
-                0,
+                PanelBytes::default(),
                 m.saturating_mul(k),
                 |ia_start, ia_end, _, _, _| {
                     scratch.run_in_tls_scope(|scratch, tls| {
@@ -409,35 +374,23 @@ fn l3_block_budget_bytes() -> Option<(usize, usize)> {
 
 /// Cache-adaptive panel-block edge for a given byte budget: large enough to
 /// amortise streaming, small enough that the block's A+B sub-panels
-/// (`~blk·(mr+nr)·k·elem_bytes`) stay cache-resident at the given `k`. Capped at
+/// (`blk` of each) stay cache-resident at the given `panel` bytes. Capped at
 /// `cap`; the floor of 1 degrades exactly to the naive loop, so an unknown/small
 /// cache can never over-block (regression-safe).
 #[inline]
-fn block_edge_for(
-    budget: usize,
-    mr: usize,
-    nr: usize,
-    k: usize,
-    elem_bytes: usize,
-    cap: usize,
-) -> usize {
-    if k == 0 {
-        return cap;
-    }
-    let per_blk = ((mr + nr) * k * elem_bytes.max(1)).max(1);
-    (budget / per_blk).clamp(1, cap)
+fn block_edge_for(budget: usize, panel: PanelBytes, cap: usize) -> usize {
+    (budget / (panel.a + panel.b).max(1)).clamp(1, cap)
 }
 
 /// Whether inner (L2) blocking captures reuse the naive stream cannot, given the
-/// operand the walk re-streams — A (the m side, `panels·r = m_panels·mr`) for a
+/// operand the walk re-streams — A (the m side, `m_panels` of them) for a
 /// column-outer order, B (the n side) for a row-outer one. If that streamed
 /// operand already fits L2 it is re-read from cache, not DRAM, so reordering
 /// tiles buys no reuse and only disturbs the prefetchers; only when it spills L2
 /// does the block save re-fetches. Mirrors [`outer_tier_pays`] for the inner
 /// tier, keyed on the streamed operand rather than the whole working set.
-fn inner_tier_pays(panels: usize, r: usize, k: usize, elem_bytes: usize, l2_bytes: usize) -> bool {
-    let streamed = panels.saturating_mul(r).saturating_mul(k).saturating_mul(elem_bytes);
-    l2_bytes > 0 && streamed > l2_bytes
+fn inner_tier_pays(panels: usize, panel_bytes: usize, l2_bytes: usize) -> bool {
+    l2_bytes > 0 && panels.saturating_mul(panel_bytes) > l2_bytes
 }
 
 /// Inner (L2) panel-block edge, or `usize::MAX` (single block, i.e. the naive
@@ -452,27 +405,45 @@ fn inner_tier_pays(panels: usize, r: usize, k: usize, elem_bytes: usize, l2_byte
 /// cluster-shared L2 (Cortex-A9/A53) it prevents sibling rectangles from evicting
 /// one another's blocks.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn inner_block_edge(
-    mr: usize,
-    nr: usize,
-    k: usize,
-    elem_bytes: usize,
+    panel: PanelBytes,
     m_panels: usize,
     n_panels: usize,
     col_outer: bool,
     l2_share: usize,
 ) -> usize {
-    let (panels, r) = if col_outer { (m_panels, mr) } else { (n_panels, nr) };
+    let (panels, bytes) = if col_outer { (m_panels, panel.a) } else { (n_panels, panel.b) };
     let share = l2_share.max(1);
-    if !inner_tier_pays(panels, r, k, elem_bytes, crate::cache::cache_info().l2 / share) {
+    if !inner_tier_pays(panels, bytes, crate::cache::cache_info().l2 / share) {
         return usize::MAX;
     }
-    block_edge_for(l2_block_budget_bytes() / share, mr, nr, k, elem_bytes, BLK_MAX)
+    block_edge_for(l2_block_budget_bytes() / share, panel, BLK_MAX)
+}
+
+/// Panels of the swept operand in an L1 block.
+const BLK_L1: usize = 4;
+
+/// Edge of the L1 blocks the inner loop cuts its operand into, or `usize::MAX` to sweep it whole.
+///
+/// The inner loop sweeps one operand for each panel the outer loop holds of the other; both are
+/// given as `(panels, panel_bytes)`. A swept operand that does not fit L1 along with the held panel
+/// is read from L2 every time, where an L1 block is read from there once. In exchange the held
+/// operand is read again for each block: it must stay in L2 along with the swept one. Unknown
+/// cache sizes (`0`) never block.
+fn l1_block_edge(
+    held: (usize, usize),
+    swept: (usize, usize),
+    l1_bytes: usize,
+    l2_bytes: usize,
+) -> usize {
+    let spills_l1 = held.1 + swept.0.saturating_mul(swept.1) > l1_bytes;
+    let block_fits_l1 = held.1 + BLK_L1 * swept.1 <= l1_bytes / 3 * 2;
+    let held_stays_in_l2 = held.0.saturating_mul(held.1) <= l2_bytes / 2;
+    if spills_l1 && block_fits_l1 && held_stays_in_l2 { BLK_L1 } else { usize::MAX }
 }
 
 /// Whether an L3 outer super-block can capture reuse the inner (L2) tier cannot.
-/// It only can when the packed working set (`A + B ≈ (m·mr + n·nr)·k·elem`)
+/// It only can when the packed working set (all the panels of A and B)
 /// actually spills the last-level cache: if both operands already fit, they stay
 /// resident across the sweep regardless of traversal order, so the reorder buys
 /// no reuse and only disturbs the hardware prefetchers — a measured net loss on
@@ -480,21 +451,8 @@ fn inner_block_edge(
 /// This is exactly the precondition the outer tier was introduced for ("a grid
 /// that exceeds L2 still re-fetches A/B from DRAM"); without the check the tier
 /// also engages on grids that never leave the LLC.
-fn outer_tier_pays(
-    m_panels: usize,
-    n_panels: usize,
-    mr: usize,
-    nr: usize,
-    k: usize,
-    elem_bytes: usize,
-    llc_bytes: usize,
-) -> bool {
-    let working_set = m_panels
-        .saturating_mul(mr)
-        .saturating_add(n_panels.saturating_mul(nr))
-        .saturating_mul(k)
-        .saturating_mul(elem_bytes);
-    llc_bytes > 0 && working_set > llc_bytes
+fn outer_tier_pays(m_panels: usize, n_panels: usize, panel: PanelBytes, llc_bytes: usize) -> bool {
+    llc_bytes > 0 && packed_operand_bytes(m_panels, n_panels, panel) > llc_bytes
 }
 
 /// Outer (L3) super-block edge, or `usize::MAX` (one block over the whole
@@ -507,12 +465,8 @@ fn outer_tier_pays(
 /// multi-threaded dispatch against the whole LLC would have them evict each
 /// other's super-blocks.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn outer_block_edge(
-    mr: usize,
-    nr: usize,
-    k: usize,
-    elem_bytes: usize,
+    panel: PanelBytes,
     inner: usize,
     m_panels: usize,
     n_panels: usize,
@@ -520,15 +474,16 @@ fn outer_block_edge(
 ) -> usize {
     let Some((llc, budget)) = l3_block_budget_bytes() else { return usize::MAX };
     let share = llc_share.max(1);
-    if !outer_tier_pays(m_panels, n_panels, mr, nr, k, elem_bytes, llc / share) {
+    if !outer_tier_pays(m_panels, n_panels, panel, llc / share) {
         return usize::MAX;
     }
-    block_edge_for(budget / share, mr, nr, k, elem_bytes, BLK_L3_MAX).max(inner)
+    block_edge_for(budget / share, panel, BLK_L3_MAX).max(inner)
 }
 
 /// Visit every `(ia, ib)` tile of the `m × n` panel rectangle exactly once,
 /// blocked two levels deep: an outer `blk_outer` super-block (L3-resident) holds
-/// inner `blk` blocks (L2-resident). `col_outer` selects the within-block inner
+/// inner `blk` blocks (L2-resident). Within one, the operand of the inner loop is
+/// cut every `blk_l1` panels (L1-resident). `col_outer` selects the within-block inner
 /// order (B-reuse vs A-reuse). When `blk_outer` spans the whole rectangle the
 /// outer loop runs once and this is exactly the single-level inner walk. Pure
 /// tile reordering ⇒ no result changes; extracted so the nesting can be
@@ -539,10 +494,12 @@ fn for_each_blocked_tile(
     n: Range<usize>,
     blk: usize,
     blk_outer: usize,
+    blk_l1: usize,
     col_outer: bool,
     mut f: impl FnMut(usize, usize) -> TractResult<()>,
 ) -> TractResult<()> {
     let blk = blk.max(1);
+    let blk_l1 = blk_l1.max(1);
     let blk_outer = blk_outer.max(blk);
     let mut jb3 = n.start;
     while jb3 < n.end {
@@ -557,15 +514,19 @@ fn for_each_blocked_tile(
                 while ja < ja3_end {
                     let ja_end = ja.saturating_add(blk).min(ja3_end);
                     if col_outer {
-                        for ib in jb..jb_end {
-                            for ia in ja..ja_end {
-                                f(ia, ib)?;
+                        for ja1 in (ja..ja_end).step_by(blk_l1) {
+                            for ib in jb..jb_end {
+                                for ia in ja1..ja1.saturating_add(blk_l1).min(ja_end) {
+                                    f(ia, ib)?;
+                                }
                             }
                         }
                     } else {
-                        for ia in ja..ja_end {
-                            for ib in jb..jb_end {
-                                f(ia, ib)?;
+                        for jb1 in (jb..jb_end).step_by(blk_l1) {
+                            for ia in ja..ja_end {
+                                for ib in jb1..jb1.saturating_add(blk_l1).min(jb_end) {
+                                    f(ia, ib)?;
+                                }
                             }
                         }
                     }
@@ -595,26 +556,33 @@ unsafe fn run_blocked<K: MatMatMulKer>(
     ker: &K,
     m: Range<usize>,
     n: Range<usize>,
-    k: usize,
     col_outer: bool,
     llc_share: usize,
     scratch: &ScratchSpaceImpl<K::Acc>,
     non_linear: &[FusedSpec],
 ) -> TractResult<()> {
     unsafe {
-        let elem = K::Acc::datum_type().size_of();
-        let (mr, nr) = (ker.mr(), ker.nr());
+        let panel = scratch.panel_bytes;
         let (m_panels, n_panels) = (m.len(), n.len());
-        let (blk, blk_outer, col_outer) = if scratch.extracts_a {
-            (usize::MAX, usize::MAX, false)
+        let (blk, blk_outer, blk_l1, col_outer) = if scratch.extracts_a {
+            (usize::MAX, usize::MAX, usize::MAX, false)
         } else {
             let l2_share = llc_share.min(crate::cache::cache_info().l2_sharers_or_one());
-            let blk = inner_block_edge(mr, nr, k, elem, m_panels, n_panels, col_outer, l2_share);
-            let blk_outer = outer_block_edge(mr, nr, k, elem, blk, m_panels, n_panels, llc_share);
-            (blk, blk_outer, col_outer)
+            let blk = inner_block_edge(panel, m_panels, n_panels, col_outer, l2_share);
+            let blk_outer = outer_block_edge(panel, blk, m_panels, n_panels, llc_share);
+            let blk_l1 = if scratch.packs_on_demand {
+                usize::MAX
+            } else {
+                let cache = crate::cache::cache_info();
+                let (l1, l2) = (cache.l1_data, cache.l2 / l2_share);
+                let (a, b) = ((m_panels, panel.a), (n_panels, panel.b));
+                let (held, swept) = if col_outer { (b, a) } else { (a, b) };
+                l1_block_edge((held.0.min(blk), held.1), (swept.0.min(blk), swept.1), l1, l2)
+            };
+            (blk, blk_outer, blk_l1, col_outer)
         };
         scratch.run_in_tls_scope(|scratch, tls| {
-            for_each_blocked_tile(m, n, blk, blk_outer, col_outer, |ia, ib| {
+            for_each_blocked_tile(m, n, blk, blk_outer, blk_l1, col_outer, |ia, ib| {
                 scratch.run_one_tile(ker, non_linear, tls, ia, ib)
             })
         })
@@ -630,7 +598,6 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
     ker: &K,
     m: usize,
     n: usize,
-    k: usize,
     col_outer: bool,
     scratch: &ScratchSpaceImpl<K::Acc>,
     non_linear: &[FusedSpec],
@@ -643,7 +610,6 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
                 ker,
                 ia_start..ia_end,
                 ib_start..ib_end,
-                k,
                 col_outer,
                 concurrency,
                 scratch,
@@ -652,30 +618,17 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
         };
         match crate::multithread::current_tract_executor() {
             Executor::SingleThread => {
-                run_blocked(ker, 0..m_panels, 0..n_panels, k, col_outer, 1, scratch, non_linear)
+                run_blocked(ker, 0..m_panels, 0..n_panels, col_outer, 1, scratch, non_linear)
             }
             #[cfg(feature = "multithread-mm")]
-            Executor::MultiThread(pool) => chunked_dispatch_rayon(
-                Some(&pool),
+            executor => chunked_dispatch(
+                dispatch_pool(&executor),
                 m_panels,
                 n_panels,
                 ker.mr(),
                 ker.nr(),
-                k,
-                K::Acc::datum_type().size_of(),
-                matmat_gate_macs(m, n, k),
-                chunk,
-            ),
-            #[cfg(feature = "multithread-mm")]
-            Executor::RayonGlobal => chunked_dispatch_rayon(
-                None,
-                m_panels,
-                n_panels,
-                ker.mr(),
-                ker.nr(),
-                k,
-                K::Acc::datum_type().size_of(),
-                matmat_gate_macs(m, n, k),
+                scratch.panel_bytes,
+                matmat_gate_macs(m, n, scratch.matmul_k),
                 chunk,
             ),
         }
@@ -789,21 +742,10 @@ fn resolve_chunks_per_thread(
     if packed_bytes <= slack_bytes { CHUNKS_PER_THREAD } else { 1 }
 }
 
-/// Bytes the packed operands of a dispatch occupy: A is `n_panels_m·mr` rows and
-/// B `n_panels_n·nr` columns, both over `k`, both padded to whole panels — which
-/// is exactly what the packers wrote and the chunks re-read.
-#[cfg(feature = "multithread-mm")]
-fn packed_operand_bytes(
-    n_panels_m: usize,
-    n_panels_n: usize,
-    mr: usize,
-    nr: usize,
-    k: usize,
-    elem: usize,
-) -> usize {
-    (n_panels_m.saturating_mul(mr).saturating_add(n_panels_n.saturating_mul(nr)))
-        .saturating_mul(k)
-        .saturating_mul(elem)
+/// Bytes the packed operands of a dispatch occupy: whole panels, which is exactly
+/// what the packers wrote and the chunks re-read.
+fn packed_operand_bytes(m_panels: usize, n_panels: usize, panel: PanelBytes) -> usize {
+    m_panels.saturating_mul(panel.a).saturating_add(n_panels.saturating_mul(panel.b))
 }
 
 /// Chunk grid for the 2D dispatch: `(nchunks_m, nchunks_n, dr_m, dr_n)`.
@@ -857,7 +799,7 @@ fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
     m.saturating_mul(n).saturating_mul(k) / MATMAT_GATE_RATIO
 }
 
-/// Dispatch the `m_panels × n_panels` panel grid across the rayon path, split into
+/// Dispatch the `m_panels × n_panels` panel grid across the executor's pool, split into
 /// the 2D chunk grid [`chunk_grid`] picks. Grids below both
 /// [`crate::multithread::current_threading_panel_threshold`] panels and
 /// [`crate::multithread::current_threading_mac_threshold`] `macs` run whole on the
@@ -872,6 +814,7 @@ fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
 /// total with a concurrency of 1 on the below-threshold path.
 ///
 /// `pool`:
+///   * a [`crate::spin_pool::SpinPool`] → its threads, the caller among them.
 ///   * `Some(p)` with `p.current_num_threads() > 1` → scoped via `p.install`
 ///     (native, custom pool path).
 ///   * `Some(p)` with a single-thread pool → the whole grid runs as one chunk
@@ -881,14 +824,13 @@ fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
 ///     via `wasm_bindgen_rayon::init_thread_pool`.
 #[cfg(feature = "multithread-mm")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn chunked_dispatch_rayon<F>(
-    pool: Option<&rayon::ThreadPool>,
+unsafe fn chunked_dispatch<'p, F>(
+    pool: impl Into<DispatchPool<'p>>,
     n_panels_m: usize,
     n_panels_n: usize,
     mr: usize,
     nr: usize,
-    k: usize,
-    elem: usize,
+    panel: PanelBytes,
     macs: usize,
     run_chunk: F,
 ) -> TractResult<()>
@@ -899,7 +841,12 @@ where
     if n_panels_m == 0 || n_panels_n == 0 {
         return Ok(());
     }
-    if pool.is_some_and(|p| p.current_num_threads() <= 1)
+    let pool = pool.into();
+    let one_thread = match pool {
+        DispatchPool::Rayon(p) => p.is_some_and(|p| p.current_num_threads() <= 1),
+        DispatchPool::Spin(p) => p.threads() <= 1,
+    };
+    if one_thread
         || (n_panels_m * n_panels_n < crate::multithread::current_threading_panel_threshold()
             && macs < crate::multithread::current_threading_mac_threshold())
     {
@@ -907,25 +854,77 @@ where
         // grid as a single chunk on the calling thread. Closure handles its own TLS scope.
         return run_chunk(0, n_panels_m, 0, n_panels_n, 1);
     }
-    let use_global = pool.is_none();
-    let cpt = chunks_per_thread(packed_operand_bytes(n_panels_m, n_panels_n, mr, nr, k, elem));
-    let body = || {
-        let nth = rayon::current_num_threads();
+    let cpt = chunks_per_thread(packed_operand_bytes(n_panels_m, n_panels_n, panel));
+    let grid = |nth: usize| {
         let (nchunks_m, nchunks_n, dr_m, dr_n) =
             chunk_grid(n_panels_m, n_panels_n, mr, nr, nth, cpt);
         let total = nchunks_m * nchunks_n;
         let concurrency = nth.min(total);
-        (0..total).into_par_iter().try_for_each(|idx| {
+        let chunk = move |idx: usize| {
             let im = idx % nchunks_m;
             let in_ = idx / nchunks_m;
             let ia_start = im * dr_m;
             let ia_end = (ia_start + dr_m).min(n_panels_m);
             let ib_start = in_ * dr_n;
             let ib_end = (ib_start + dr_n).min(n_panels_n);
-            run_chunk(ia_start, ia_end, ib_start, ib_end, concurrency)
-        })
+            (ia_start, ia_end, ib_start, ib_end, concurrency)
+        };
+        (total, chunk)
     };
-    if use_global { body() } else { pool.unwrap().install(body) }
+    match pool {
+        DispatchPool::Rayon(rayon_pool) => {
+            let body = || {
+                let (total, chunk) = grid(rayon::current_num_threads());
+                (0..total).into_par_iter().try_for_each(|idx| {
+                    let (a0, a1, b0, b1, c) = chunk(idx);
+                    run_chunk(a0, a1, b0, b1, c)
+                })
+            };
+            match rayon_pool {
+                Some(p) => p.install(body),
+                None => body(),
+            }
+        }
+        DispatchPool::Spin(p) => {
+            let (total, chunk) = grid(p.threads());
+            p.run(total, |idx| {
+                let (a0, a1, b0, b1, c) = chunk(idx);
+                run_chunk(a0, a1, b0, b1, c)
+            })
+        }
+    }
+}
+
+/// Where [`chunked_dispatch`] runs its chunks: a rayon pool (`None` for rayon's
+/// global pool) or a [`crate::spin_pool::SpinPool`].
+#[cfg(feature = "multithread-mm")]
+#[derive(Clone, Copy)]
+enum DispatchPool<'p> {
+    Rayon(Option<&'p rayon::ThreadPool>),
+    Spin(&'p crate::spin_pool::SpinPool),
+}
+
+/// The pool a multithreaded executor dispatches on.
+#[cfg(feature = "multithread-mm")]
+fn dispatch_pool(executor: &Executor) -> DispatchPool<'_> {
+    match executor {
+        Executor::MultiThread(pool) => DispatchPool::Rayon(Some(pool)),
+        Executor::Spin(pool) => DispatchPool::Spin(pool),
+        Executor::RayonGlobal | Executor::SingleThread => DispatchPool::Rayon(None),
+    }
+}
+
+#[cfg(feature = "multithread-mm")]
+impl<'p> From<Option<&'p rayon::ThreadPool>> for DispatchPool<'p> {
+    fn from(pool: Option<&'p rayon::ThreadPool>) -> DispatchPool<'p> {
+        DispatchPool::Rayon(pool)
+    }
+}
+
+/// The panels of an `mr`x`nr` kernel over `k`, `elem` bytes per element.
+#[cfg(test)]
+fn panels(mr: usize, nr: usize, k: usize, elem: usize) -> PanelBytes {
+    PanelBytes { a: mr * k * elem, b: nr * k * elem }
 }
 
 #[cfg(all(test, feature = "multithread-mm"))]
@@ -938,11 +937,20 @@ mod dispatch_tests {
     ) -> Vec<(usize, usize, usize, usize, Option<usize>)> {
         let calls = Mutex::new(vec![]);
         unsafe {
-            chunked_dispatch_rayon(pool, 32, 32, 8, 8, 1024, 4, usize::MAX, |a, b, c, d, conc| {
-                assert_eq!(conc, 1);
-                calls.lock().unwrap().push((a, b, c, d, rayon::current_thread_index()));
-                Ok(())
-            })
+            chunked_dispatch(
+                pool,
+                32,
+                32,
+                8,
+                8,
+                panels(8, 8, 1024, 4),
+                usize::MAX,
+                |a, b, c, d, conc| {
+                    assert_eq!(conc, 1);
+                    calls.lock().unwrap().push((a, b, c, d, rayon::current_thread_index()));
+                    Ok(())
+                },
+            )
             .unwrap();
         }
         calls.into_inner().unwrap()
@@ -967,10 +975,11 @@ mod blocked_walk_tests {
         n: Range<usize>,
         blk: usize,
         blk_outer: usize,
+        blk_l1: usize,
         col_outer: bool,
     ) -> Vec<(usize, usize)> {
         let mut v = Vec::new();
-        for_each_blocked_tile(m, n, blk, blk_outer, col_outer, |ia, ib| {
+        for_each_blocked_tile(m, n, blk, blk_outer, blk_l1, col_outer, |ia, ib| {
             v.push((ia, ib));
             Ok(())
         })
@@ -991,21 +1000,30 @@ mod blocked_walk_tests {
                 for &blk in &[1, 3, 16, usize::MAX] {
                     for &blk_outer in &[blk, blk.saturating_add(1), 64, usize::MAX] {
                         for &col_outer in &[false, true] {
-                            let tiles = collect(m0..m0 + m, n0..n0 + n, blk, blk_outer, col_outer);
-                            assert_eq!(
-                                tiles.len(),
-                                m * n,
-                                "m={m} n={n} blk={blk} outer={blk_outer}"
-                            );
-                            let set: HashSet<_> = tiles.iter().copied().collect();
-                            assert_eq!(
-                                set.len(),
-                                m * n,
-                                "duplicate tiles m={m} n={n} blk={blk} outer={blk_outer}"
-                            );
-                            for ia in m0..m0 + m {
-                                for ib in n0..n0 + n {
-                                    assert!(set.contains(&(ia, ib)), "missing ({ia},{ib})");
+                            for &blk_l1 in &[1, 4, usize::MAX] {
+                                let tiles = collect(
+                                    m0..m0 + m,
+                                    n0..n0 + n,
+                                    blk,
+                                    blk_outer,
+                                    blk_l1,
+                                    col_outer,
+                                );
+                                assert_eq!(
+                                    tiles.len(),
+                                    m * n,
+                                    "m={m} n={n} blk={blk} outer={blk_outer}"
+                                );
+                                let set: HashSet<_> = tiles.iter().copied().collect();
+                                assert_eq!(
+                                    set.len(),
+                                    m * n,
+                                    "duplicate tiles m={m} n={n} blk={blk} outer={blk_outer}"
+                                );
+                                for ia in m0..m0 + m {
+                                    for ib in n0..n0 + n {
+                                        assert!(set.contains(&(ia, ib)), "missing ({ia},{ib})");
+                                    }
                                 }
                             }
                         }
@@ -1023,7 +1041,7 @@ mod blocked_walk_tests {
         for &(m, n) in &[(40, 7), (80, 80), (13, 29)] {
             for &blk in &[1, 4, 16] {
                 for &col_outer in &[false, true] {
-                    let two_tier = collect(0..m, 0..n, blk, usize::MAX, col_outer);
+                    let two_tier = collect(0..m, 0..n, blk, usize::MAX, usize::MAX, col_outer);
                     let mut single = Vec::new();
                     let mut jb = 0;
                     while jb < n {
@@ -1061,15 +1079,15 @@ mod blocked_walk_tests {
     fn outer_tier_gated_on_working_set_spilling_llc() {
         let llc = 2 * 1024 * 1024; // 2 MiB, f32 (elem = 4)
         // Small grid: (64·8 + 8·8)·64·4 ≈ 144 KiB ⇒ fits ⇒ no outer tier.
-        assert!(!outer_tier_pays(64, 8, 8, 8, 64, 4, llc));
+        assert!(!outer_tier_pays(64, 8, panels(8, 8, 64, 4), llc));
         // Large grid: (256·8 + 256·8)·256·4 ≈ 4 MiB ⇒ spills ⇒ engage.
-        assert!(outer_tier_pays(256, 256, 8, 8, 256, 4, llc));
+        assert!(outer_tier_pays(256, 256, panels(8, 8, 256, 4), llc));
         // A boundary working set equal to the LLC does not spill it.
-        assert!(!outer_tier_pays(1, 0, llc, 0, 1, 1, llc));
+        assert!(!outer_tier_pays(1, 0, panels(llc, 0, 1, 1), llc));
         // Unknown LLC (0) never engages, whatever the grid.
-        assert!(!outer_tier_pays(4096, 4096, 8, 8, 4096, 4, 0));
+        assert!(!outer_tier_pays(4096, 4096, panels(8, 8, 4096, 4), 0));
         // k = 0 (empty reduction) has no working set ⇒ never engages.
-        assert!(!outer_tier_pays(4096, 4096, 8, 8, 0, 4, llc));
+        assert!(!outer_tier_pays(4096, 4096, panels(8, 8, 0, 4), llc));
     }
 
     /// Inner blocking engages only when the operand the walk re-streams — A for a
@@ -1080,15 +1098,35 @@ mod blocked_walk_tests {
         let l2 = 1024 * 1024; // 1 MiB, f32 (elem = 4)
         // inception Conv2d_4a_3x3 grid (16×12 kernel), k=720.
         // col_outer streams A (m side, panels=12 r=16): 12·16·720·4 ≈ 540 KiB ⇒ fits.
-        assert!(!inner_tier_pays(12, 16, 720, 4, l2));
+        assert!(!inner_tier_pays(12, 16 * 720 * 4, l2));
         // row_outer streams B (n side, panels=421 r=12): 421·12·720·4 ≈ 14.5 MiB ⇒ spills.
-        assert!(inner_tier_pays(421, 12, 720, 4, l2));
+        assert!(inner_tier_pays(421, 12 * 720 * 4, l2));
         // A large square (m side, panels=256 r=16, k=512): 256·16·512·4 ≈ 8 MiB ⇒ spills.
-        assert!(inner_tier_pays(256, 16, 512, 4, l2));
+        assert!(inner_tier_pays(256, 16 * 512 * 4, l2));
         // Undetectable L2 (0) never engages — degrades to the naive loop.
-        assert!(!inner_tier_pays(4096, 16, 4096, 4, 0));
+        assert!(!inner_tier_pays(4096, 16 * 4096 * 4, 0));
         // k = 0 (empty reduction) has no working set.
-        assert!(!inner_tier_pays(4096, 16, 0, 4, l2));
+        assert!(!inner_tier_pays(4096, 0, l2));
+    }
+
+    /// L1 blocks engage only when the held panel and the swept operand spill L1, panels small enough to leave room
+    /// for the block, and a held operand that stays in L2.
+    #[test]
+    fn l1_tier_gated_on_both_operands() {
+        let (l1, l2) = (48 * 1024, 1280 * 1024);
+        let panel = 8 * 384;
+        assert_eq!(l1_block_edge((48, panel), (32, panel), l1, l2), BLK_L1);
+        // The swept operand fits L1, but not along with the held panel.
+        assert_eq!(l1_block_edge((48, panel), (16, panel), l1, l2), BLK_L1);
+        // Both fit.
+        assert_eq!(l1_block_edge((48, panel), (4, panel), l1, l2), usize::MAX);
+        // Four panels and the held one do not.
+        assert_eq!(l1_block_edge((48, 4 * panel), (32, 4 * panel), l1, l2), usize::MAX);
+        // The held operand spills L2.
+        assert_eq!(l1_block_edge((480, panel), (32, panel), l1, l2), usize::MAX);
+        // Unknown caches.
+        assert_eq!(l1_block_edge((48, panel), (32, panel), 0, l2), usize::MAX);
+        assert_eq!(l1_block_edge((48, panel), (32, panel), l1, 0), usize::MAX);
     }
 
     /// Grids, kernel aspect ratios and thread counts worth checking the chunk
@@ -1116,7 +1154,7 @@ mod blocked_walk_tests {
     const RATIOS: &[(usize, usize)] = &[(8, 8), (16, 4), (32, 32), (64, 1)];
 
     /// The four numbers `chunk_grid` returns must tile the panel grid exactly:
-    /// `chunked_dispatch_rayon` turns them into work items, so an empty chunk is
+    /// `chunked_dispatch` turns them into work items, so an empty chunk is
     /// a wasted dispatch, an overlap would double-compute a tile, and a gap would
     /// leave part of C uninitialised.
     #[cfg(feature = "multithread-mm")]
@@ -1186,14 +1224,13 @@ mod blocked_walk_tests {
         let work_items = |k: usize| {
             let calls = AtomicUsize::new(0);
             unsafe {
-                chunked_dispatch_rayon(
+                chunked_dispatch(
                     Some(&pool),
                     32,
                     1,
                     64,
                     1,
-                    0,
-                    0,
+                    PanelBytes::default(),
                     2048 * k,
                     |_, _, _, _, _| {
                         calls.fetch_add(1, Ordering::Relaxed);
@@ -1221,10 +1258,19 @@ mod blocked_walk_tests {
             let calls = AtomicUsize::new(0);
             let macs = matmat_gate_macs(16, 400, k);
             unsafe {
-                chunked_dispatch_rayon(Some(&pool), 1, 50, 16, 8, k, 2, macs, |_, _, _, _, _| {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                })
+                chunked_dispatch(
+                    Some(&pool),
+                    1,
+                    50,
+                    16,
+                    8,
+                    panels(16, 8, k, 2),
+                    macs,
+                    |_, _, _, _, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )
             }
             .unwrap();
             calls.into_inner()
@@ -1280,9 +1326,12 @@ mod blocked_walk_tests {
     #[test]
     fn packed_operand_bytes_counts_whole_panels() {
         // 32x8 panels of a 12x8 kernel over k=4032, f32.
-        assert_eq!(packed_operand_bytes(32, 8, 12, 8, 4032, 4), (32 * 12 + 8 * 8) * 4032 * 4);
+        assert_eq!(
+            packed_operand_bytes(32, 8, panels(12, 8, 4032, 4)),
+            (32 * 12 + 8 * 8) * 4032 * 4
+        );
         // Saturating, so a degenerate shape gates conservatively rather than wrapping.
-        assert_eq!(packed_operand_bytes(usize::MAX, 1, 12, 8, 4032, 4), usize::MAX);
+        assert_eq!(packed_operand_bytes(usize::MAX, 1, panels(12, 8, 4032, 4)), usize::MAX);
     }
 
     /// The grid is shaped to minimise packed-operand re-reads: A is read once per
@@ -1316,5 +1365,16 @@ mod blocked_walk_tests {
                 }
             }
         }
+    }
+
+    /// The blocks are sized by what the packings of the product hold, not by the accumulator.
+    #[test]
+    fn panels_count_the_packed_elements() -> TractResult<()> {
+        let ker = &*crate::generic::mmm::generic_i32_4x4;
+        let (packing, t) = (crate::pack::PackedI8K4::new(4), Tensor::zero::<i8>(&[8, 15])?);
+        let packed = packing.pack_view(&t.view(), 1, 0)?;
+        let bytes = PanelBytes::new(ker, &*packed, &*packed, 15);
+        assert_eq!((bytes.a, bytes.b), (4 * 16, 4 * 16));
+        Ok(())
     }
 }

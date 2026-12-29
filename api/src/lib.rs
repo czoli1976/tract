@@ -111,6 +111,10 @@ pub trait NnefInterface: Debug + Sized {
 pub struct OnnxOptions {
     /// Discard the shapes the model file declares and let tract infer them.
     pub ignore_value_info: bool,
+    /// Read the weights kept in files beside the model only when they are needed: a GPU
+    /// runtime then streams each of them to the device. The files must stay in place until the
+    /// model is prepared. Only for a model loaded from a path.
+    pub lazy_external_data: bool,
     /// Assertions over the model symbols, applied once the model is parsed, for
     /// instance `["h>=0", "w>=0"]`. Each one goes to tract's assertion parser
     /// unchanged.
@@ -142,6 +146,12 @@ impl OnnxOptions {
     /// Discard the shapes the model file declares and let tract infer them.
     pub fn ignore_value_info(mut self, ignore: bool) -> Self {
         self.ignore_value_info = ignore;
+        self
+    }
+
+    /// Read the weights kept in files beside the model only when they are needed.
+    pub fn lazy_external_data(mut self, lazy: bool) -> Self {
+        self.lazy_external_data = lazy;
         self
     }
 
@@ -327,6 +337,7 @@ pub trait InferenceModelInterface: Debug + Sized {
     fn input_count(&self) -> Result<usize>;
     fn output_count(&self) -> Result<usize>;
     fn input_name(&self, id: usize) -> Result<String>;
+    /// The name the model gives to its output, or the name of its node when it gives none.
     fn output_name(&self, id: usize) -> Result<String>;
 
     fn input_fact(&self, id: usize) -> Result<Self::InferenceFact>;
@@ -360,6 +371,7 @@ pub trait ModelInterface: Debug + Sized {
 
     fn input_name(&self, id: usize) -> Result<String>;
 
+    /// The name the model gives to its output, or the name of its node when it gives none.
     fn output_name(&self, id: usize) -> Result<String>;
 
     fn input_fact(&self, id: usize) -> Result<Self::Fact>;

@@ -121,7 +121,9 @@ where
     let v = vec![TC::max_value(); ker.mr() * ker.nr()];
     let c = mmm_stride_storage(&v, ker.nr());
     let non_linear = tvec![FusedKerSpec::Clear, FusedKerSpec::Store(c), FusedKerSpec::Done];
-    let err = ker.kernel(&non_linear);
+    // SAFETY: kernel tests run only where the host offers the kernel's instruction set, over
+    // buffers they own and size for the tile.
+    let err = unsafe { ker.kernel(&non_linear) };
     assert_eq!(err, 0);
     let expected = vec![TC::zero(); v.len()];
     display_error(&v, &expected, ker.mr(), ker.nr());
@@ -145,7 +147,9 @@ where
         item_size: ker_item_size(TC::datum_type()),
     };
     let non_linear = tvec![FusedKerSpec::Clear, FusedKerSpec::Store(c), FusedKerSpec::Done];
-    let err = ker.kernel(&non_linear);
+    // SAFETY: kernel tests run only where the host offers the kernel's instruction set, over
+    // buffers they own and size for the tile.
+    let err = unsafe { ker.kernel(&non_linear) };
     assert_eq!(err, 0);
     let mut expected = vec![TC::max_value(); v.len()];
     for c in 0..ker.nr() {
@@ -200,7 +204,9 @@ where
         FusedKerSpec::Store(dst_store),
         FusedKerSpec::Done,
     ];
-    let err = ker.kernel(&non_linear);
+    // SAFETY: kernel tests run only where the host offers the kernel's instruction set, over
+    // buffers they own and size for the tile.
+    let err = unsafe { ker.kernel(&non_linear) };
     assert_eq!(err, 0);
     let expected: Vec<TI> = (0..ker.mr() * ker.nr()).map(|i| (1 + i).as_()).collect();
     display_error(&dst, &expected, ker.mr(), ker.nr());
@@ -226,7 +232,9 @@ where
     ops.push(FusedKerSpec::Done);
     let expected =
         (0..v.len()).map(|ix| expect(ix / ker.nr(), ix % ker.nr(), v[ix])).collect::<Vec<TI>>();
-    let err = ker.kernel(&ops);
+    // SAFETY: kernel tests run only where the host offers the kernel's instruction set, over
+    // buffers they own and size for the tile.
+    let err = unsafe { ker.kernel(&ops) };
     assert_eq!(err, 0);
     display_error(&v, &expected, ker.mr(), ker.nr());
     assert_eq!(v, expected);
@@ -303,14 +311,18 @@ where
 {
     let len = ker.mr() * ker.nr();
     let v: Vec<TI> = (0..len).map(|f| (f + 1).as_()).collect();
-    let rows: Vec<TI> = (0..ker.mr()).map(|f| (f + 3).as_()).collect();
-    let cols: Vec<TI> = (0..ker.nr()).map(|f| (f + 2).as_()).collect();
-    fused_ops::<K, TI, _>(
-        ker,
-        &v,
-        &[FusedKerSpec::AddRowColProducts(rows.as_ptr(), cols.as_ptr())],
-        |row, col, c| c + cols[col] * rows[row],
-    )
+    // Integers too wide for 16 bits, on either side.
+    let wide = if TI::datum_type().is_integer() { 70_001 } else { 1 };
+    for (row_scale, col_scale) in [(1, 1), (wide, 1), (1, wide)] {
+        let rows: Vec<TI> = (0..ker.mr()).map(|f| ((f + 3) * row_scale).as_()).collect();
+        let cols: Vec<TI> = (0..ker.nr()).map(|f| ((f + 2) * col_scale).as_()).collect();
+        fused_ops::<K, TI, _>(
+            ker,
+            &v,
+            &[FusedKerSpec::AddRowColProducts(rows.as_ptr(), cols.as_ptr())],
+            |row, col, c| c + cols[col] * rows[row],
+        );
+    }
 }
 
 pub fn return_c_clear<K, TI>(ker: &K)

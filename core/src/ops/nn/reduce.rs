@@ -12,9 +12,8 @@ use std::iter::Sum;
 use std::mem::transmute;
 use tract_data::internal::ClampCast;
 use tract_data::itertools::Itertools;
-use tract_linalg::half_slice::f16_to_f32;
 use tract_linalg::multithread::par_chunks_mut;
-use tract_linalg::routines::Func;
+use tract_linalg::routines::{REDUCE_MAX_F32, REDUCE_MIN_F32, REDUCE_SUM_F16, REDUCE_SUM_F32};
 use tract_ndarray::prelude::*;
 use tract_num_traits::{AsPrimitive, Bounded};
 
@@ -97,14 +96,24 @@ impl Reducer {
                 ArgMin(last) => {
                     r!(Self::reduce_t(dt)(self, axes, &output_shape, input, argmin_t, *last))
                 }
-                Min => r!(Self::reduce_t(dt)(self, axes, &output_shape, input, min_t, ())),
-                Max => r!(Self::reduce_t(dt)(self, axes, &output_shape, input, max_t, ())),
+                Min => {
+                    let kernel = REDUCE_MIN_F32.reduce();
+                    r!(Self::reduce_t(dt)(self, axes, &output_shape, input, min_t, &*kernel))
+                }
+                Max => {
+                    let kernel = REDUCE_MAX_F32.reduce();
+                    r!(Self::reduce_t(dt)(self, axes, &output_shape, input, max_t, &*kernel))
+                }
                 Prod => {
                     r!(Self::reduce_t(dt)(self, axes, &output_shape, input, prod_t, ()); Self::reduce_t(self, axes, &output_shape, input, q_prod_t, (zp, scale)))
                 }
                 Sum => {
                     if dt.is_float() {
-                        dispatch_floatlike!(Self::sum(dt)(self, axes, input))
+                        dispatch_floatlike!(Self::sum(dt)(self, axes, input))?
+                    } else if dt == DatumType::I32 {
+                        self.sum::<i32>(axes, input)?
+                    } else if dt == DatumType::I64 {
+                        self.sum::<i64>(axes, input)?
                     } else {
                         r!(Self::reduce_t(dt)(
                             self,
@@ -164,14 +173,19 @@ impl Reducer {
     // treatment. we could use the same "algo" for min, max and prod, to the
     // price of more code in the library. argmax and argmin are more
     // tricky (not associative)
-    unsafe fn sum<T>(&self, axes: &[usize], input: &Tensor) -> Tensor
+    unsafe fn sum<T>(&self, axes: &[usize], input: &Tensor) -> TractResult<Tensor>
     where
         T: Copy + Datum + num_traits::Zero + Sum,
         f16: AsPrimitive<T>,
         f32: AsPrimitive<T>,
     {
         if axes.len() == 0 {
-            return input.to_owned();
+            return Ok(input.to_owned());
+        }
+        if input.len() == 0 {
+            let mut shape: TVec<usize> = input.shape().into();
+            axes.iter().for_each(|&axis| shape[axis] = 1);
+            return Tensor::zero::<T>(&shape);
         }
 
         // use tract-optimized path only when single reuction axis and is at end
@@ -217,7 +231,7 @@ impl Reducer {
                     }
                     let mut out_shape: Vec<usize> = vec![1; k];
                     out_shape.extend_from_slice(&input.shape()[k..]);
-                    return ArrayD::from_shape_vec(IxDyn(&out_shape), out).unwrap().into_tensor();
+                    return Ok(ArrayD::from_shape_vec(IxDyn(&out_shape), out)?.into_tensor());
                 }
             }
             let mut operative_axes = vec![];
@@ -251,7 +265,7 @@ impl Reducer {
                 output.insert_axis(axis).unwrap();
             }
 
-            output
+            Ok(output)
         } else {
             let mut output: Option<ArrayD<T>> = None;
             for axis in axes.iter().copied() {
@@ -278,9 +292,8 @@ impl Reducer {
                     let n_rows = full.len() / reduced_dim;
                     let mut out = vec![T::zero(); n_rows];
                     let total = full.len();
-                    // Reduce kernels are Send + Sync; build once and share by ref.
-                    let sum_f16 = Func::ReduceSum.reduce_f16().unwrap();
-                    let sum_f32 = Func::ReduceSum.reduce_f32().unwrap();
+                    let sum_f16 = REDUCE_SUM_F16.reduce();
+                    let sum_f32 = REDUCE_SUM_F32.reduce();
                     tract_linalg::multithread::par_chunks_mut(
                         &mut out,
                         1,
@@ -291,12 +304,12 @@ impl Reducer {
                             if reduced_dim >= 4 && T::datum_type() == f16::datum_type() {
                                 for (x, c) in o.iter_mut().zip(rows) {
                                     let c: &[f16] = unsafe { std::mem::transmute(c) };
-                                    *x = sum_f16.run_with_params(c, ())?.as_();
+                                    *x = sum_f16.run_with_params(c, ()).as_();
                                 }
                             } else if reduced_dim >= 4 && T::datum_type() == f32::datum_type() {
                                 for (x, c) in o.iter_mut().zip(rows) {
                                     let c: &[f32] = unsafe { std::mem::transmute(c) };
-                                    *x = sum_f32.run_with_params(c, ())?.as_();
+                                    *x = sum_f32.run_with_params(c, ()).as_();
                                 }
                             } else {
                                 // reduced_dim < 4 (kernel dispatch not worth it) or a
@@ -322,7 +335,7 @@ impl Reducer {
                     })
                 });
             }
-            output.unwrap().into_tensor()
+            Ok(output.expect("axes is not empty").into_tensor())
         }
     }
 
@@ -330,7 +343,7 @@ impl Reducer {
         let dt = input.datum_type();
         ensure!(dt.is_float(), "Mean reducer on non-float {dt:?}");
         if dt == f64::datum_type() {
-            let mut output = unsafe { self.sum::<f64>(axes, input) };
+            let mut output = unsafe { self.sum::<f64>(axes, input)? };
             let norm = output.len() as f64 / input.len() as f64;
             output
                 .try_as_plain_ram_mut()?
@@ -352,7 +365,7 @@ impl Reducer {
             Some(wide) => Cow::Borrowed(wide),
             None => input.cast_to::<f32>()?,
         };
-        let mut output = unsafe { self.sum::<f32>(axes, &input) };
+        let mut output = unsafe { self.sum::<f32>(axes, &input)? };
         let norm = output.len() as f32 / input.len() as f32;
         output.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.iter_mut().for_each(|x| *x *= norm);
         Ok(output.cast_to_dt(dt)?.into_owned())
@@ -362,18 +375,19 @@ impl Reducer {
         let dt = input.datum_type();
         let mut input = input.cast_to::<f32>()?.into_owned();
         input.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.iter_mut().for_each(|x| *x = *x * *x);
-        let mut output = unsafe { self.sum::<f32>(axis, &input) };
+        let mut output = unsafe { self.sum::<f32>(axis, &input)? };
         let norm = output.len() as f32 / input.len() as f32;
         output.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.iter_mut().for_each(|x| *x *= norm);
         Ok(output.cast_to_dt(dt)?.into_owned())
     }
 }
 
-/// How many elements [`mean_f16_rows`] widens at a time.
+/// Trailing row length from which an f16 mean sums each row in place rather than widening the
+/// whole input to f32 first.
 const MEAN_F16_BLOCK: usize = 1024;
 
-/// Mean of an f16 tensor over the axes from `leading` on, which must not be empty. Widens to f32
-/// a block at a time, so that no f32 copy of the input is made.
+/// Mean of an f16 tensor over the axes from `leading` on, which must not be empty. Rows are
+/// summed into f32 totals by the host's `SumWide` routine, without an f32 copy of the input.
 fn mean_f16_rows(input: &Tensor, leading: usize) -> TractResult<Tensor> {
     let mut shape: TVec<usize> = input.shape().into();
     let row_len = shape[leading..].iter().product::<usize>();
@@ -381,21 +395,14 @@ fn mean_f16_rows(input: &Tensor, leading: usize) -> TractResult<Tensor> {
     let mut output = Tensor::zero::<f16>(&shape)?;
     let plain = input.try_as_plain_ram()?;
     let src = plain.as_slice::<f16>()?;
-    let sum = Func::ReduceSum.reduce_f32()?;
+    let sum = tract_linalg::routines::SUM_WIDE_F16.best_here();
     par_chunks_mut(
         output.try_as_plain_ram_mut()?.as_slice_mut::<f16>()?,
         1,
         src.len(),
         |first_row, means| {
-            let mut wide = [0f32; MEAN_F16_BLOCK];
             for (mean, row) in means.iter_mut().zip(src[first_row * row_len..].chunks(row_len)) {
-                let mut total = 0f32;
-                for block in row.chunks(MEAN_F16_BLOCK) {
-                    let wide = &mut wide[..block.len()];
-                    f16_to_f32(block, wide);
-                    total += sum.run(wide)?;
-                }
-                *mean = f16::from_f32(total / row_len as f32);
+                *mean = f16::from_f32(sum(row) / row_len as f32);
             }
             Ok(())
         },
@@ -435,7 +442,7 @@ where
         .0 as i64
 }
 
-fn max_t<T>(v: ArrayViewD<T>, _: ()) -> T
+fn max_t<T>(v: ArrayViewD<T>, kernel: &dyn tract_linalg::reduce::Reduce<f32>) -> T
 where
     T: Copy + Datum + num_traits::Bounded + ::std::cmp::PartialOrd,
 {
@@ -444,14 +451,14 @@ where
         && !slice.is_empty()
     {
         let slice = unsafe { transmute::<&[T], &[f32]>(slice) };
-        let max = Func::ReduceMax.reduce_f32().unwrap().run(slice).unwrap();
+        let max = kernel.run(slice);
         // SAFETY: T is f32 in this branch (checked above).
         return unsafe { std::mem::transmute_copy::<f32, T>(&max) };
     }
     v.fold(T::min_value(), |acc, &v| if acc > v { acc } else { v })
 }
 
-fn min_t<T>(v: ArrayViewD<T>, _: ()) -> T
+fn min_t<T>(v: ArrayViewD<T>, kernel: &dyn tract_linalg::reduce::Reduce<f32>) -> T
 where
     T: Copy + Datum + num_traits::Bounded + ::std::cmp::PartialOrd,
 {
@@ -460,7 +467,7 @@ where
         && !slice.is_empty()
     {
         let slice = unsafe { transmute::<&[T], &[f32]>(slice) };
-        let min = Func::ReduceMin.reduce_f32().unwrap().run(slice).unwrap();
+        let min = kernel.run(slice);
         // SAFETY: T is f32 in this branch (checked above).
         return unsafe { std::mem::transmute_copy::<f32, T>(&min) };
     }
@@ -502,10 +509,21 @@ fn any_bool(v: ArrayViewD<bool>, _: ()) -> bool {
     v.iter().any(|v| *v)
 }
 
+tract_data::declare_deviation!(
+    F4,
+    [tract_data::precision::TRACT_TOLERATE_RED_ACC = "f16"],
+    "f16 Reduce<Sum> rounds in half on the CPU: partials are combined in f16, and the \
+     arm64fp16 kernel accumulates in f16 lanes"
+);
+
 #[derive(Clone, Debug, new, Hash, PartialEq, Eq)]
 pub struct Reduce {
     pub axes: TVec<usize>,
     pub reducer: Reducer,
+    /// The type the reduction may not compute below, resolved at codegen from the precision
+    /// policy (deviation F4 for an f16 sum). `None` before codegen: the reducer's own rules.
+    #[new(default)]
+    pub compute_floor_dt: Option<DatumType>,
 }
 
 impl Op for Reduce {
@@ -513,7 +531,11 @@ impl Op for Reduce {
         format!("Reduce<{:?}>", self.reducer).into()
     }
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![format!("axes: {:?}", self.axes)])
+        let mut info = vec![format!("axes: {:?}", self.axes)];
+        if let Some(floor) = self.compute_floor_dt {
+            info.push(format!("compute floor: {floor:?}"));
+        }
+        Ok(info)
     }
     op_as_typed_op!();
 }
@@ -522,7 +544,15 @@ impl EvalOp for Reduce {
     op_out_of_plan!();
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
-        Ok(tvec!(self.reducer.reduce(&self.axes, &inputs[0])?.into()))
+        let input = &inputs[0];
+        if let Some(floor) = self.compute_floor_dt
+            && floor.size_of() > input.datum_type().size_of()
+            && input.datum_type().is_float()
+        {
+            let wide = self.reducer.reduce(&self.axes, &*input.cast_to_dt(floor)?)?;
+            return Ok(tvec!(wide.cast_to_dt(input.datum_type())?.into_owned().into()));
+        }
+        Ok(tvec!(self.reducer.reduce(&self.axes, input)?.into()))
     }
 }
 
@@ -550,6 +580,20 @@ impl TypedOp for Reduce {
             inputs[0].datum_type
         };
         Ok(tvec!(dt.fact(shape)))
+    }
+
+    fn codegen(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        rule_if!(self.compute_floor_dt.is_none());
+        rule_if!(self.reducer == Reducer::Sum);
+        let dt = model.outlet_fact(node.inputs[0])?.datum_type;
+        rule_if!(dt == f16::datum_type());
+        let floor = if F4.allowed(&model.properties)? { dt } else { f32::datum_type() };
+        let op = Reduce { compute_floor_dt: Some(floor), ..self.clone() };
+        Ok(Some(TypedModelPatch::replace_single_op(model, node, &node.inputs, op)?))
     }
 
     fn declutter(
@@ -671,6 +715,7 @@ impl Reduce {
             &node.name,
             Self {
                 reducer: self.reducer,
+                compute_floor_dt: None,
                 axes: prec_reduce
                     .axes
                     .iter()
@@ -850,6 +895,42 @@ fn is_square_through_axis_ops<'a>(
 mod tests {
     use super::*;
 
+    /// An f16 sum of 4096 ones down a non-last axis: summed in half, the running total stops
+    /// at 2048. The floor codegen resolves decides which of the two the optimized model returns.
+    fn f16_sum_of_ones(knobs: &[(&str, &str)], tolerate: Option<&str>) -> (DatumType, f32) {
+        tract_data::knobs::KnobScope::for_tests(knobs.iter().copied()).unwrap().enter(|| {
+            let mut model = TypedModel::default();
+            if let Some(formats) = tolerate {
+                model
+                    .properties
+                    .insert("tract.tolerate.red.acc".into(), rctensor0(formats.to_string()));
+            }
+            let x = model.add_source("x", f16::fact([4096, 2])).unwrap();
+            let sum = model.wire_node("sum", Reduce::new(tvec!(0), Reducer::Sum), &[x]).unwrap();
+            model.select_output_outlets(&sum).unwrap();
+            let model = model.into_optimized().unwrap();
+            let floor = model
+                .nodes()
+                .iter()
+                .find_map(|n| n.op_as::<Reduce>())
+                .and_then(|op| op.compute_floor_dt)
+                .unwrap();
+            let ones = tensor2(&[[f16::ONE; 2]; 4096]);
+            let out = model.into_runnable().unwrap().run(tvec!(ones.into())).unwrap();
+            (floor, out[0].try_as_plain_ram().unwrap().as_slice::<f16>().unwrap()[0].to_f32())
+        })
+    }
+
+    #[test]
+    fn f16_sum_floor_follows_the_profile_and_tolerance() {
+        let strict = [("TRACT_TOLERATE_PROFILE", "strict")];
+        assert_eq!(f16_sum_of_ones(&[], None), (DatumType::F16, 2048.0));
+        assert_eq!(f16_sum_of_ones(&strict, None), (DatumType::F32, 4096.0));
+        assert_eq!(f16_sum_of_ones(&strict, Some("f16")), (DatumType::F16, 2048.0));
+        let revoked = [("TRACT_TOLERATE_PROFILE", "strict"), ("TRACT_TOLERATE_RED_ACC", "none")];
+        assert_eq!(f16_sum_of_ones(&revoked, Some("f16")), (DatumType::F32, 4096.0));
+    }
+
     // Guards the f32 max reduction (max_t): the SIMD `max_f32` kernel result must
     // be returned (contiguous path), with the scalar fold used only for strided
     // slices. Checked against explicit per-row / per-col references.
@@ -996,5 +1077,34 @@ mod tests {
             let want = (0..r).map(|i| data[i * c + j]).fold(f32::MAX, f32::min);
             assert_eq!(g, want, "col {j}");
         }
+    }
+
+    /// The sums of i64 past the i32 range, over the last axis, others, several and none left.
+    #[test]
+    fn sum_of_i64_keeps_its_64_bits() -> TractResult<()> {
+        let values: Vec<i64> = (0..24).map(|i| (i - 7) << 33).collect();
+        let input = Tensor::from_shape(&[2, 3, 4], &values)?;
+        for axes in [&[0usize][..], &[1], &[2], &[0, 2], &[1, 2], &[0, 1, 2]] {
+            let found = Reducer::Sum.reduce(axes, &input)?;
+            let mut expected = input.to_plain_array_view::<i64>()?.to_owned();
+            for &axis in axes {
+                expected = expected.sum_axis(Axis(axis)).insert_axis(Axis(axis));
+            }
+            assert_eq!(found, expected.into_tensor(), "{axes:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sum_over_an_empty_axis_is_zero() -> TractResult<()> {
+        for dt in [DatumType::F32, DatumType::I32, DatumType::I64] {
+            for axes in [&[1usize][..], &[2], &[1, 2]] {
+                let input = Tensor::zero_dt(dt, &[2, 3, 0])?;
+                let shape = (0..3).map(|ax| if axes.contains(&ax) { 1 } else { input.shape()[ax] });
+                let expected = Tensor::zero_dt(dt, &shape.collect_vec())?;
+                assert_eq!(Reducer::Sum.reduce(axes, &input)?, expected, "{dt:?} {axes:?}");
+            }
+        }
+        Ok(())
     }
 }

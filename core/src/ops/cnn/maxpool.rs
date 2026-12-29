@@ -267,6 +267,9 @@ impl OptMaxPool {
         input: &Tensor,
         geo: &ConcretePoolGeometry,
     ) -> TractResult<Option<Tensor>> {
+        if let Some(out) = self.try_2x2_s1_f16_nchw(input, geo)? {
+            return Ok(Some(out));
+        }
         let input_plain = input.try_as_plain_ram()?;
         let keys: Vec<i16> =
             input_plain.as_slice::<f16>()?.iter().map(|x| f16_to_key(*x)).collect();
@@ -278,6 +281,60 @@ impl OptMaxPool {
         let values: Vec<f16> =
             keys_plain.as_slice::<i16>()?.iter().map(|k| key_to_f16(*k)).collect();
         Ok(Some(Tensor::from_shape(keys.shape(), &values)?))
+    }
+
+    /// Unpadded 2x2 stride-1 NCHW f16 pool over contiguous planes, through the host's
+    /// `MaxPool2x2Planes` routine where it has one.
+    fn try_2x2_s1_f16_nchw(
+        &self,
+        input: &Tensor,
+        geo: &ConcretePoolGeometry,
+    ) -> TractResult<Option<Tensor>> {
+        let Some(kernel) = tract_linalg::routines::MAX_POOL_2X2_PLANES_F16.best_here() else {
+            return Ok(None);
+        };
+        let patch = &geo.patch;
+        let ish = &geo.input_shape;
+        let osh = &geo.output_shape;
+        if self.pool_spec.data_format != crate::ops::nn::DataFormat::NCHW
+            || patch.rank() != 2
+            || patch.spec.kernel_shape[..] != [2, 2]
+            || patch.spec.strides[..] != [1, 1]
+            || patch.spec.dilations[..] != [1, 1]
+            || patch.pad_before[..] != [0, 0]
+            || patch.pad_after[..] != [0, 0]
+        {
+            return Ok(None);
+        }
+        let (h, w) = (ish.hw_dims()[0], ish.hw_dims()[1]);
+        let (oh, ow) = (patch.output_shape[0], patch.output_shape[1]);
+        let (n, c) = (*ish.n().unwrap_or(&1), *ish.c());
+        if h < 2
+            || w < 9
+            || oh != h - 1
+            || ow != w - 1
+            || *ish.w_stride() != 1
+            || *ish.h_stride() != w
+            || *ish.c_stride() != h * w
+            || *osh.w_stride() != 1
+            || *osh.h_stride() != ow
+            || *osh.c_stride() != oh * ow
+            || (n > 1
+                && (*ish.n_stride().unwrap_or(&0) != c * h * w
+                    || *osh.n_stride().unwrap_or(&0) != c * oh * ow))
+        {
+            return Ok(None);
+        }
+        let src = input.try_as_plain_ram()?;
+        let src = src.as_slice::<f16>()?;
+        let mut output = unsafe { Tensor::uninitialized_dt(input.datum_type(), &osh.shape)? };
+        let dst = unsafe { output.as_slice_mut_unchecked::<f16>() };
+        // SAFETY: the geometry checks above are the kernel's contract: at least 2 rows of at
+        // least 9 contiguous points, planes packed back to back in and out.
+        unsafe {
+            kernel(src.as_ptr(), dst.as_mut_ptr(), h, w, n * c);
+        }
+        Ok(Some(output))
     }
 
     /// Any 2D pool, walked one output row at a time over images of contiguous pixels: a
@@ -449,13 +506,14 @@ unsafe fn maxpool_2x2_f32(
     let x0 = pl.max(0) as usize;
     let x1 = ((w - 1 + pl).max(0) as usize).min(ow);
     let plane_len = oh * ow;
+    let valid_block = tract_linalg::routines::MAX_POOL_2X2_VALID_F32.best_here();
     let one_plane = |p: isize, plane_out: *mut f32| unsafe {
         let iptr = i_base as *const f32;
         let nn = p / c;
         let cc = p % c;
         let in_base = nn * in_stride + cc * ic_stride;
         if simd_s1 && y1 > y0 && x1 > x0 {
-            maxpool_2x2_s1_valid_f32(
+            valid_block(
                 iptr.offset(in_base + (y0 as isize - pt) * ih_stride + (x0 as isize - pl)),
                 plane_out.offset(y0 as isize * oh_stride + x0 as isize),
                 y1 - y0,
@@ -465,11 +523,9 @@ unsafe fn maxpool_2x2_f32(
             );
         }
         for oy in 0..oh {
-            let interior_y = simd_s1 && oy >= y0 && oy < y1;
-            for ox in 0..ow {
-                if interior_y && ox >= x0 && ox < x1 {
-                    continue;
-                }
+            let interior_y = simd_s1 && oy >= y0 && oy < y1 && x1 > x0;
+            let border = if interior_y { (0..x0).chain(x1..ow) } else { (0..ow).chain(0..0) };
+            for ox in border {
                 let mut m = f32::MIN;
                 for ky in 0..2 {
                     let iy = oy as isize * sh + ky - pt;
@@ -502,61 +558,6 @@ unsafe fn maxpool_2x2_f32(
             unsafe { one_plane(p, out.as_mut_ptr().offset(out_base)) };
         }
         Ok(())
-    }
-}
-
-unsafe fn maxpool_2x2_s1_valid_f32(
-    iptr: *const f32,
-    optr: *mut f32,
-    oh: usize,
-    ow: usize,
-    ih_stride: isize,
-    oh_stride: isize,
-) {
-    unsafe {
-        for oy in 0..oh {
-            let row0 = iptr.offset(oy as isize * ih_stride);
-            let row1 = iptr.offset((oy as isize + 1) * ih_stride);
-            let dst = optr.offset(oy as isize * oh_stride);
-            let mut ox = 0usize;
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::*;
-                while ox + 4 <= ow {
-                    let a = vld1q_f32(row0.add(ox));
-                    let b = vld1q_f32(row0.add(ox + 1));
-                    let c = vld1q_f32(row1.add(ox));
-                    let d = vld1q_f32(row1.add(ox + 1));
-                    vst1q_f32(dst.add(ox), vmaxq_f32(vmaxq_f32(a, b), vmaxq_f32(c, d)));
-                    ox += 4;
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                if is_x86_feature_detected!("avx") {
-                    use std::arch::x86_64::*;
-                    while ox + 8 <= ow {
-                        let a = _mm256_loadu_ps(row0.add(ox));
-                        let b = _mm256_loadu_ps(row0.add(ox + 1));
-                        let c = _mm256_loadu_ps(row1.add(ox));
-                        let d = _mm256_loadu_ps(row1.add(ox + 1));
-                        _mm256_storeu_ps(
-                            dst.add(ox),
-                            _mm256_max_ps(_mm256_max_ps(a, b), _mm256_max_ps(c, d)),
-                        );
-                        ox += 8;
-                    }
-                }
-            }
-            while ox < ow {
-                let m = (*row0.add(ox))
-                    .max(*row0.add(ox + 1))
-                    .max(*row1.add(ox))
-                    .max(*row1.add(ox + 1));
-                *dst.add(ox) = m;
-                ox += 1;
-            }
-        }
     }
 }
 
@@ -643,6 +644,7 @@ mod tests {
         let cases = [
             (tvec![5usize, 5], PaddingSpec::SameUpper, tvec![1usize, 1]),
             (tvec![2, 2], PaddingSpec::Valid, tvec![2, 2]),
+            (tvec![2, 2], PaddingSpec::Valid, tvec![1, 1]),
             (tvec![5, 3], PaddingSpec::Valid, tvec![2, 3]),
             (tvec![7, 4], PaddingSpec::SameLower, tvec![1, 2]),
             (tvec![3, 5], PaddingSpec::SameUpper, tvec![3, 1]),
@@ -693,6 +695,49 @@ mod tests {
     }
 
     #[test]
+    fn maxpool_f16_2x2_s1_matches_reference_at_kernel_widths() {
+        let specials =
+            [f16::NAN, f16::INFINITY, f16::NEG_INFINITY, f16::ZERO, f16::NEG_ZERO, f16::MIN];
+        for w in [8usize, 9, 10, 16, 17] {
+            let shape = [1usize, 2, 3, w];
+            let data: Vec<f16> = (0..shape.iter().product::<usize>())
+                .map(|i| {
+                    if i % 7 == 6 {
+                        specials[(i / 7) % specials.len()]
+                    } else {
+                        f16::from_f32((i * 104729 % 2003) as f32 * 0.25 - 250.0)
+                    }
+                })
+                .collect();
+            let input = Tensor::from_shape(&shape, &data).unwrap().into_tvalue();
+            let pool_spec = PoolSpec::new(
+                DataFormat::NCHW,
+                tvec![2usize, 2],
+                PaddingSpec::Valid,
+                None,
+                Some(tvec![1usize, 1]),
+                2,
+                2,
+            );
+            let run = |with_index_outputs| {
+                MaxPool { pool_spec: pool_spec.clone(), with_index_outputs }
+                    .eval(&EvalContext::out_of_plan(), tvec!(input.clone()))
+                    .unwrap()
+                    .remove(0)
+            };
+            let (fast, reference) = (run(None), run(Some(DatumType::I32)));
+            assert_eq!(fast.shape(), reference.shape(), "w {w}");
+            let (fast, reference) =
+                (fast.try_as_plain_ram().unwrap(), reference.try_as_plain_ram().unwrap());
+            assert_eq!(
+                fast.as_slice::<f16>().unwrap(),
+                reference.as_slice::<f16>().unwrap(),
+                "w {w}"
+            );
+        }
+    }
+
+    #[test]
     fn optimized_maxpool_has_concrete_geometry() {
         let (model, input) = test_case();
         let plain = model.clone().into_runnable().unwrap().run(input.clone()).unwrap();
@@ -710,5 +755,19 @@ mod tests {
 
         let opt = optimized.into_runnable().unwrap().run(input).unwrap();
         assert_eq!(*opt[0], *plain[0]);
+    }
+
+    #[test]
+    fn opt_maxpool_rejects_mismatched_input_shape() {
+        let spec =
+            PoolSpec::new(DataFormat::NCHW, tvec![2, 2], PaddingSpec::Valid, None, None, 1, 1);
+        let geo = spec
+            .compute_geo(&[1.into(), 1.into(), 4.into(), 4.into()])
+            .unwrap()
+            .optimize_if(Some(&[1, 1, 4, 4]))
+            .unwrap();
+        let op = OptMaxPool::new(spec, None, geo);
+        let input = Tensor::zero::<f32>(&[1, 1, 1, 1]).unwrap();
+        assert!(op.eval(&EvalContext::out_of_plan(), tvec![input.into_tvalue()]).is_err());
     }
 }

@@ -26,6 +26,13 @@ tract_data::declare_knob!(
 );
 
 tract_data::declare_knob!(
+    prepare TRACT_SME_F16_ACCUMULATE,
+    bool,
+    false,
+    "aarch64: let an f16 matmul whose accumulator may be f16 run on the FEAT_SME_F16F16 kernels, which round the accumulator to f16 after every K step. Off by default: such a matmul stays on the SME tile that accumulates in f32."
+);
+
+tract_data::declare_knob!(
     global TRACT_CPU_AARCH64_KIND,
     Option<String>,
     None,
@@ -93,6 +100,13 @@ tract_data::declare_knob!(
     Option<usize>,
     None,
     "Force the number of chunks per thread a multithreaded matmul is split in."
+);
+
+tract_data::declare_knob!(
+    global TRACT_LAZY_PACK_PREFETCH_PANELS,
+    usize,
+    8,
+    "Panels a lazily packed row-major matmul operand prefetches ahead of the panel it fills. 0 disables the prefetch."
 );
 
 tract_data::declare_knob!(

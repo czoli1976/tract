@@ -9,11 +9,25 @@ use tract_linalg::mmm::{
     AsInputValue, EagerPackedInput, FusedSpec, MMMInputValue, MatMatMul, OutputStore,
     OutputStoreSpec, PackedMatrixStorage, PanelExtractInput, PanelExtractor,
 };
+use tract_linalg::multithread::Executor;
+use tract_linalg::multithread::multithread_tract_scope;
 use tract_linalg::pack::PackedFormat;
 use tract_linalg::{BinOp, Scaler};
 use tract_smallvec::ToSmallVec;
 
 use super::ModePicker;
+
+/// Track an output axis index across the removal of a unit axis. The removed
+/// axis can be the m or n axis itself, which is only ever unit-sized here: the
+/// store then reads a zero stride for that side, the extent the kernel is given
+/// falls back to 1, and both are what a squeezed unit axis means.
+fn squeeze_c_axis(current: Option<usize>, removed: usize) -> Option<usize> {
+    match current {
+        Some(ax) if ax == removed => None,
+        Some(ax) => Some(ax - (ax > removed) as usize),
+        None => None,
+    }
+}
 
 /// If `new` is `old` with only size-1 axes dropped (non-unit axes untouched, in
 /// order, nothing added or merged), return the removed axis indices; otherwise
@@ -39,6 +53,8 @@ fn pure_squeeze_removed(old: &[usize], new: &[usize]) -> Option<TVec<usize>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MatMulOperand {
     Input(usize),
+    /// Runtime input index for each prepacked kernel mode.
+    ModeInputs(Vec<usize>),
     Const(Box<dyn MMMInputValue>),
 }
 
@@ -54,6 +70,7 @@ impl MatMulOperand {
                     .unwrap_unchecked()
                     .value()
             },
+            MatMulOperand::ModeInputs(_) => unreachable!("multimode matmul is not trivial"),
             MatMulOperand::Const(v) => &**v,
         }
     }
@@ -112,9 +129,14 @@ impl ProtoFusedSpec {
             ProtoFusedSpec::AddMatMul { geo, a, b, packings } => {
                 let resolve =
                     |operand: &'t MatMulOperand, mapping: &MapOutputAxisToInput| match operand {
-                        MatMulOperand::Input(i) => {
+                        MatMulOperand::Input(_) | MatMulOperand::ModeInputs(_) => {
+                            let i = match operand {
+                                MatMulOperand::Input(i) => *i,
+                                MatMulOperand::ModeInputs(modes) => modes[mode],
+                                _ => unreachable!(),
+                            };
                             let storage =
-                                inputs[*i].try_storage_as::<PackedMatrixStorage>().unwrap();
+                                inputs[i].try_storage_as::<PackedMatrixStorage>().unwrap();
                             let idx = mapping.flat_index(output_coords, storage.batch_strides());
                             storage.value_at_flat(idx)
                         }
@@ -264,10 +286,19 @@ impl ProtoFusedSpec {
     fn check_inputs(&self, inputs: &[&TypedFact]) -> TractResult<()> {
         use ProtoFusedSpec::*;
         match self {
-            AddMatMul { a, b, .. } => {
+            AddMatMul { a, b, packings, .. } => {
                 for operand in [a, b] {
-                    if let MatMulOperand::Input(ix) = operand {
-                        ensure!(inputs[*ix].is_exotic());
+                    match operand {
+                        MatMulOperand::Input(ix) => ensure!(inputs[*ix].is_exotic()),
+                        MatMulOperand::ModeInputs(modes) => {
+                            ensure!(modes.len() == packings.len());
+                            ensure!(
+                                modes
+                                    .iter()
+                                    .all(|&ix| inputs.get(ix).is_some_and(|f| f.is_exotic()))
+                            );
+                        }
+                        MatMulOperand::Const(_) => (),
                     }
                 }
             }
@@ -322,26 +353,25 @@ impl ProtoFusedSpec {
                 geo.c_to_b_axis_mapping.rm_c_axis(axis);
             }
             BinScalar(..) | Scaler(..) | AddRowColProducts(_, _) | LeakyRelu(_) => {}
-            BinPerRow(_, _, map) | BinPerCol(_, _, map) => map.rm_c_axis(axis),
-            AddUnicast(_, _, map) => {
-                map.rm_c_axis(axis);
+            BinPerRow(_, _, map) | BinPerCol(_, _, map) | AddUnicast(_, _, map) => {
+                map.rm_c_axis(axis)
             }
             Store(oss, ..) => {
                 for oss in oss {
-                    match oss {
-                        OutputStoreSpec::View { m_axis, n_axis, .. } => {
-                            if let Some(m) = m_axis {
-                                *m -= (*m > axis) as usize
-                            };
-                            if let Some(n) = n_axis {
-                                *n -= (*n > axis) as usize
-                            }
-                        }
-                        OutputStoreSpec::Strides { .. } => {}
-                    }
+                    rm_store_c_axis(oss, axis);
                 }
             }
         }
+    }
+}
+
+fn rm_store_c_axis(oss: &mut OutputStoreSpec, axis: usize) {
+    match oss {
+        OutputStoreSpec::View { m_axis, n_axis, .. } => {
+            *m_axis = squeeze_c_axis(*m_axis, axis);
+            *n_axis = squeeze_c_axis(*n_axis, axis);
+        }
+        OutputStoreSpec::Strides { .. } => {}
     }
 }
 
@@ -362,6 +392,7 @@ impl MapOutputAxisToInput {
 
     #[inline]
     fn rm_c_axis(&mut self, axis: usize) {
+        self.0.retain(|(c, _)| *c != axis);
         for (c, _) in &mut self.0 {
             *c -= (*c > axis) as usize;
         }
@@ -494,6 +525,38 @@ impl EvalOp for OptMatMul {
 }
 
 impl OptMatMul {
+    /// How many groups to split the `n_items` matmuls of a batched evaluation
+    /// into, each group running its items one after the other on one thread; or
+    /// `None` to run them in turn, each threaded on its own. Splits when the
+    /// executor has several threads, the batch as a whole clears the matmul
+    /// threading gate, and either one item alone would not clear it or there are
+    /// at least as many items as threads.
+    fn batch_groups(
+        &self,
+        ctx: &EvalContext,
+        mmm: &dyn MatMatMul,
+        m: usize,
+        n: usize,
+        n_items: usize,
+    ) -> Option<usize> {
+        let threads = tract_linalg::multithread::current_executor_threads();
+        if threads < 2 || n_items < 2 {
+            return None;
+        }
+        let k = self.micro_ops.iter().find_map(|o| match o {
+            ProtoFusedSpec::AddMatMul { geo, .. } => geo.k.eval_to_i64(ctx.symbols).ok(),
+            _ => None,
+        })? as usize;
+        let panels = m.divceil(mmm.mr()) * n.divceil(mmm.nr());
+        let macs = if n == 1 { m * k } else { m * n * k / 4 };
+        let panel_gate = tract_linalg::multithread::current_threading_panel_threshold();
+        let mac_gate = tract_linalg::multithread::current_threading_mac_threshold();
+        let item_threads = panels >= panel_gate || macs >= mac_gate;
+        let batch_threads = panels.saturating_mul(n_items) >= panel_gate
+            || macs.saturating_mul(n_items) >= mac_gate;
+        (batch_threads && (!item_threads || n_items >= threads)).then(|| threads.min(n_items))
+    }
+
     fn eval_with_scratch(
         &self,
         ctx: &EvalContext,
@@ -503,6 +566,9 @@ impl OptMatMul {
         unsafe {
             let c_shape = self.c_fact.shape.eval_to_usize(ctx.symbols)?;
             let mut c = Tensor::uninitialized_dt(self.c_fact.datum_type, &c_shape)?;
+            if c.len() == 0 {
+                return Ok(tvec!(c.into_tvalue()));
+            }
             let m = self.c_m_axis.map(|c_m| c.shape()[c_m]).unwrap_or(1);
             let n = self.c_n_axis.map(|c_n| c.shape()[c_n]).unwrap_or(1);
             let mode = self.mode_picker.pick(n)?;
@@ -552,6 +618,29 @@ impl OptMatMul {
                 }
                 if let Some(ax) = self.c_n_axis {
                     looping_shape[ax] = 1;
+                }
+                let n_items = looping_shape.iter().product::<usize>();
+                if let Some(groups) = self.batch_groups(ctx, mmm, m, n, n_items) {
+                    let items: Vec<TVec<FusedSpec>> = indices(&*looping_shape)
+                        .into_iter()
+                        .map(|c_coords| {
+                            self.micro_ops
+                                .iter()
+                                .map(|o| o.resolve(&inputs, c_coords.slice(), &mut c, mmm, mode))
+                                .collect()
+                        })
+                        .collect();
+                    tract_linalg::multithread::par_ranges(items.len(), groups, |range| {
+                        let mut scratch = mmm.allocate_scratch_space();
+                        multithread_tract_scope(Executor::SingleThread, || {
+                            for uops in &items[range] {
+                                mmm.run_with_scratch_space(m, n, scratch.as_mut(), uops)
+                                    .context("In mmm.run_with_scratch_space")?;
+                            }
+                            Ok(())
+                        })
+                    })?;
+                    return Ok(tvec!(c.into_tvalue()));
                 }
                 for c_coords in indices(&*looping_shape) {
                     for ix in 0..self.micro_ops.len() {
@@ -829,18 +918,16 @@ impl OptMatMul {
         self.trivial_path = self.can_use_trivial_path();
     }
 
-    /// If `into` is a pure unit-axis squeeze of this op's (concrete) output that
-    /// leaves the m/n axes intact, return a clone whose store produces the
-    /// squeezed shape directly. `None` when the reshape can't be absorbed.
+    /// If `into` is a pure unit-axis squeeze of this op's (concrete) output,
+    /// return a clone whose store produces the squeezed shape directly. A
+    /// squeezed m or n axis becomes `None` on the clone. `None` when the reshape
+    /// can't be absorbed.
     fn absorb_squeeze(&self, into: &IntoShape) -> Option<Self> {
         if into.strides != Tensor::natural_strides(&into.dims) {
             return None;
         }
         let old = self.c_fact.shape.as_concrete()?;
         let removed = pure_squeeze_removed(old, &into.dims)?;
-        if removed.iter().any(|ax| Some(*ax) == self.c_m_axis || Some(*ax) == self.c_n_axis) {
-            return None;
-        }
         // A non-unit matmul batch axis (e.g. grouped conv) makes the packed
         // inputs per-batch; folding any axis then desyncs that batch indexing.
         // Only fuse when every batch axis is trivial (size 1).
@@ -852,12 +939,8 @@ impl OptMatMul {
         let mut new_op = self.clone();
         for axis in removed.iter().rev() {
             new_op.c_fact.shape.remove_axis(*axis).ok()?;
-            if let Some(c_m_axis) = &mut new_op.c_m_axis {
-                *c_m_axis -= (*c_m_axis > *axis) as usize;
-            }
-            if let Some(c_n_axis) = &mut new_op.c_n_axis {
-                *c_n_axis -= (*c_n_axis > *axis) as usize;
-            }
+            new_op.c_m_axis = squeeze_c_axis(new_op.c_m_axis, *axis);
+            new_op.c_n_axis = squeeze_c_axis(new_op.c_n_axis, *axis);
             for uop in &mut new_op.micro_ops {
                 uop.rm_c_axis(*axis);
             }
@@ -937,6 +1020,9 @@ impl OptMatMul {
                     MatMulOperand::Const(const_value(*i)?)
                 }
                 MatMulOperand::Input(i) => MatMulOperand::Input(remap[*i].unwrap()),
+                MatMulOperand::ModeInputs(modes) => {
+                    MatMulOperand::ModeInputs(modes.iter().map(|&i| remap[i].unwrap()).collect())
+                }
                 MatMulOperand::Const(v) => MatMulOperand::Const(v.clone()),
             })
         };
@@ -996,6 +1082,27 @@ impl OptMatMul {
         Ok(Some(patch))
     }
 
+    /// How each matmul of the batch finds its row or column of an operand of that shape, or `None`
+    /// if the operand is not one vector along `axis` for each of them, or one for them all. The
+    /// kernels need the items of a vector side by side.
+    fn map_vector_operand(
+        &self,
+        operand: &ShapeFact,
+        axis: usize,
+        other_axis: Option<usize>,
+    ) -> Option<MapOutputAxisToInput> {
+        let c = &self.c_fact.shape;
+        let is_vector = operand.rank() == c.rank()
+            && operand[axis] == c[axis]
+            && other_axis.is_none_or(|ax| operand[ax].is_one())
+            && operand.iter().skip(axis + 1).all(|d| d.is_one())
+            && operand.iter().zip(c.iter()).all(|(o, c)| o.is_one() || o == c);
+        is_vector.then(|| {
+            let mapped = |ax: &usize| *ax == axis || !operand[*ax].is_one();
+            MapOutputAxisToInput((0..c.rank()).filter(mapped).map(|ax| (ax, ax)).collect())
+        })
+    }
+
     fn fuse_binary(
         &self,
         model: &TypedModel,
@@ -1025,37 +1132,151 @@ impl OptMatMul {
                 &additional_input,
             );
         }
-        let other_shape = fact.shape.to_owned();
-        if self.c_m_axis.is_some_and(|ax| {
-            other_shape[ax] == self.c_fact.shape[ax] && other_shape[ax] == other_shape.volume()
-        }) {
-            return self.fuse_op(
-                model,
-                node,
-                patch,
-                vec![ProtoFusedSpec::BinPerRow(
-                    value,
-                    binop,
-                    MapOutputAxisToInput(tvec!((self.c_m_axis.unwrap(), self.c_m_axis.unwrap()))),
-                )],
-                &additional_input,
-            );
-        }
-        if self.c_n_axis.is_some_and(|ax| {
-            other_shape[ax] == self.c_fact.shape[ax] && other_shape[ax] == other_shape.volume()
-        }) {
-            return self.fuse_op(
-                model,
-                node,
-                patch,
-                vec![ProtoFusedSpec::BinPerCol(
-                    value,
-                    binop,
-                    MapOutputAxisToInput(tvec!((self.c_n_axis.unwrap(), self.c_n_axis.unwrap()))),
-                )],
-                &additional_input,
-            );
+        for (axis, other_axis, fused) in [
+            (self.c_m_axis, self.c_n_axis, ProtoFusedSpec::BinPerRow as fn(_, _, _) -> _),
+            (self.c_n_axis, self.c_m_axis, ProtoFusedSpec::BinPerCol),
+        ] {
+            if let Some(map) =
+                axis.and_then(|ax| self.map_vector_operand(&fact.shape, ax, other_axis))
+            {
+                let fused = vec![fused(value, binop, map)];
+                return self.fuse_op(model, node, patch, fused, &additional_input);
+            }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::einsum::EinSum;
+    use crate::ops::math::{add, sub};
+
+    #[test]
+    fn a_batch_of_products_without_rows_is_empty() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let a = model.add_source("a", f32::fact(dims!(2, s, 3)))?;
+        let b = model.add_source("b", f32::fact([2, 3, 4]))?;
+        let op = EinSum::new("bmk,bkn->bmn".parse()?, f32::datum_type());
+        let c = model.wire_node("product", op, &[a, b])?;
+        model.select_output_outlets(&c)?;
+        let model = model.into_optimized()?.into_runnable()?;
+        let a = Tensor::zero::<f32>(&[2, 0, 3])?.into_tvalue();
+        let b = Tensor::zero::<f32>(&[2, 3, 4])?.into_tvalue();
+        assert_eq!(model.run(tvec!(a, b))?[0].shape(), [2, 0, 4]);
+        Ok(())
+    }
+
+    /// A batch of products followed by one row, one column and one scalar to combine, as the zero
+    /// points of a quantized product are. Returns the number of operators left after the product.
+    fn check_batched_corrections(expr: &str, m: usize, n: usize) -> TractResult<usize> {
+        let (batch, k) = (3, 5);
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let (a_shape, b_shape) = if expr.starts_with("bmk") {
+            ([batch, m, k], [batch, k, n])
+        } else {
+            ([batch, k, m], [batch, n, k])
+        };
+        let symbolic = |shape: [usize; 3], at: usize| {
+            let mut shape: TVec<TDim> = shape.iter().map(|d| d.to_dim()).collect();
+            shape[at] = s.to_dim();
+            shape
+        };
+        let m_axis = 1 + expr.starts_with("bkm") as usize;
+        let a = model.add_source("a", i8::fact(symbolic(a_shape, m_axis)))?;
+        let b = model.add_source("b", i8::fact(b_shape))?;
+        let per_col = model.add_source("per_col", i32::fact([batch, 1, n]))?;
+        let per_row = model.add_source("per_row", i32::fact(symbolic([batch, m, 1], 1)))?;
+        let scalar = model.add_source("scalar", i32::fact([1, 1, 1]))?;
+        let op = EinSum::new(expr.parse()?, i32::datum_type());
+        let c = model.wire_node("product", op, &[a, b])?;
+        let c = model.wire_node("minus_col", sub(), &[c[0], per_col])?;
+        let c = model.wire_node("minus_row", sub(), &[c[0], per_row])?;
+        let c = model.wire_node("plus_scalar", add(), &[c[0], scalar])?;
+        model.select_output_outlets(&c)?;
+
+        let small = |shape: &[usize], seed: usize| -> TractResult<TValue> {
+            let len = shape.iter().product::<usize>();
+            let items: Vec<i8> = (0..len).map(|i| ((i * 37 + seed) % 255) as u8 as i8).collect();
+            Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+        };
+        let large = |shape: &[usize], seed: i32| -> TractResult<TValue> {
+            let len = shape.iter().product::<usize>() as i32;
+            let items: Vec<i32> = (0..len).map(|i| (i + seed) * 100_003).collect();
+            Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+        };
+        let inputs = tvec!(
+            small(&a_shape, 11)?,
+            small(&b_shape, 5)?,
+            large(&[batch, 1, n], 1)?,
+            large(&[batch, m, 1], 1000)?,
+            large(&[1, 1, 1], 77)?,
+        );
+        let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+        let optimized = model.into_optimized()?;
+        let left = optimized
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.op_is::<crate::ops::binary::TypedBinOp>() || n.op.name().starts_with("Opt")
+            })
+            .filter(|n| !n.op_is::<OptMatMul>() && !n.op.name().contains("Pack"))
+            .count();
+        let found = optimized.into_runnable()?.run(inputs)?;
+        expected[0].close_enough(&found[0], Approximation::Exact)?;
+        Ok(left)
+    }
+
+    /// A column shared by the batch, which may be of one product, and columns whose items are not
+    /// side by side since the axis of the batch comes last.
+    #[test]
+    fn batched_corrections_follow_the_axes_of_their_operand() -> TractResult<()> {
+        let small = |shape: &[usize]| -> TractResult<TValue> {
+            let items: Vec<i8> =
+                (0..shape.iter().product()).map(|i: usize| (i * 37 % 255) as u8 as i8).collect();
+            Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+        };
+        for (expr, by_batch, fused) in
+            [("bmk,bkn->bmn", false, true), ("bmk,bkn->mbn", true, false)]
+        {
+            let (m, k, n) = (11, 5, 9);
+            let mut model = TypedModel::default();
+            let b = model.symbols.sym("B");
+            let lhs = model.add_source("a", i8::fact(dims!(b, m, k)))?;
+            let rhs = model.add_source("b", i8::fact(dims!(b, k, n)))?;
+            let column = if by_batch { dims!(m, b, 1) } else { dims!(1, m, 1) };
+            let column = model.add_source("column", i32::fact(column))?;
+            let op = EinSum::new(expr.parse()?, i32::datum_type());
+            let c = model.wire_node("product", op, &[lhs, rhs])?;
+            let c = model.wire_node("minus_column", sub(), &[c[0], column])?;
+            model.select_output_outlets(&c)?;
+            let optimized = model.clone().into_optimized()?;
+            assert_eq!(optimized.node(optimized.outputs[0].node).op_is::<OptMatMul>(), fused);
+            let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
+            for b in [1, 3] {
+                let column = if by_batch { [m, b, 1] } else { [1, m, 1] };
+                let items = (0..column.iter().product::<usize>() as i32).map(|i| i * 100_003);
+                let column = Tensor::from_shape(&column, &items.collect::<Vec<_>>())?;
+                let inputs = tvec!(small(&[b, m, k])?, small(&[b, k, n])?, column.into_tvalue());
+                let expected = model.run(inputs.clone())?;
+                expected[0].close_enough(&optimized.run(inputs)?[0], Approximation::Exact)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_corrections_are_fused() -> TractResult<()> {
+        for expr in ["bmk,bkn->bmn", "bkm,bnk->bmn"] {
+            for (m, n) in [(1, 1), (1, 16), (7, 9), (8, 8), (16, 1), (17, 33), (70, 65)] {
+                let left = check_batched_corrections(expr, m, n)
+                    .with_context(|| format!("{expr} m:{m} n:{n}"))?;
+                assert_eq!(left, 0, "{expr} m:{m} n:{n}");
+            }
+        }
+        Ok(())
     }
 }

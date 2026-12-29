@@ -21,6 +21,11 @@ const CAN_FUSE: fn(&FusedSpec) -> bool = |f| {
 // / ShiftLeft) bit-exactly; only LeakyRelu is unsupported (kernel returns 1).
 const CAN_FUSE_I32: fn(&FusedSpec) -> bool = |f| !matches!(f, FusedSpec::LeakyRelu(_));
 
+#[cfg(tract_sme_f16f16)]
+mod f16f16;
+#[cfg(tract_sme_f16f16)]
+pub use f16f16::has_sme_f16f16;
+
 MMMExternKernel!(aarch64; sme_qmmm_i32_32x32<i32>(32,32)@(128,128) isa(Aarch64Sme2) can_fuse(CAN_FUSE_I32)
     packing[1] = i8i8 => |k| k.with_packing(crate::pack::PackedI8K4::new(32), crate::pack::PackedI8K4::new(32));
     store(i8));
@@ -52,7 +57,7 @@ unsafe fn streaming_vector_bytes() -> u64 {
 // fall back to the portable path. MUST only be called once FEAT_SME is known
 // present.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sme_geometry_supported() -> bool {
+pub(super) fn sme_geometry_supported() -> bool {
     // SVL = 512 bits = 64 bytes.
     unsafe { streaming_vector_bytes() == 64 }
 }
@@ -202,19 +207,43 @@ pub fn has_sme2() -> bool {
     false
 }
 
-/// The SME tile for every f32 matmul but a GEMV, and for f16 ones from 32 columns: below that the
-/// Apple AMX f16 tiles, which accumulate in f16, are ahead of the f32-accumulating SME tile.
+/// The SME tile for every f32 matmul but a GEMV. For f16, which it reaches through its widening
+/// packing only where the query accepts an f32 accumulator, it takes matmuls from 32 columns,
+/// and narrower ones from 8 columns once K pays for the column padding. Where Apple AMX is present, its f16
+/// tiles stay ahead on 32 rows, on a K from 2048, and below 32 columns unless M is under 128
+/// and K long. An f16 matmul with K under 32 and fewer than 128 rows is too small to pay for the
+/// tile either.
 fn sme_preferred(
-    _isa: &IsaSet,
+    isa: &IsaSet,
     dt: DatumType,
     query: &Query,
     _suitable: &[Suitable],
 ) -> Option<&'static str> {
+    let tile = Some(sme_mmm_f32_32x32.name.as_str());
     match (dt, query.n) {
         (DatumType::F32 | DatumType::F16, Some(1)) => None,
-        (DatumType::F32, _) => Some(sme_mmm_f32_32x32.name.as_str()),
-        (DatumType::F16, Some(n)) if n < 32 => None,
-        (DatumType::F16, _) => Some(sme_mmm_f32_32x32.name.as_str()),
+        (DatumType::F32, _) => tile,
+        (DatumType::F16, n) => {
+            let amx = isa.has(crate::isa::Isa::Aarch64AppleAmx);
+            let (m, k) = (query.m, query.k);
+            let sme = match n {
+                Some(n) if n < 32 => {
+                    let (Some(m), Some(k)) = (m, k) else { return None };
+                    if amx {
+                        n >= 12 && (32..128).contains(&m) && k >= 1024
+                    } else if n >= 12 {
+                        (m >= 64 && k >= 512) || (m >= 32 && k >= 1024)
+                    } else {
+                        n >= 8 && ((m >= 256 && k >= 1024) || (m >= 128 && k >= 2048))
+                    }
+                }
+                _ => {
+                    let short = k.is_some_and(|k| k < 32) && m.is_some_and(|m| m < 128);
+                    !short && (!amx || (m.is_none_or(|m| m >= 64) && k.is_none_or(|k| k < 2048)))
+                }
+            };
+            if sme { tile } else { None }
+        }
         _ => None,
     }
 }
@@ -256,9 +285,38 @@ inventory::submit! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Scaler;
     use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
     use tract_data::internal::Approximation;
     use tract_data::internal::TractResult;
+
+    fn f16_pick(isa: IsaSet, m: usize, k: usize, n: usize) -> Option<&'static str> {
+        sme_preferred(
+            &isa,
+            DatumType::F16,
+            &Query::plain(DatumType::F16, Some(m), Some(k), Some(n)),
+            &[],
+        )
+    }
+
+    #[test]
+    fn f16_sme_hands_off_to_amx_and_neon() {
+        let sme = IsaSet::of_arch(crate::isa::Arch::Aarch64).with(crate::isa::Isa::Aarch64Sme);
+        let amx = sme.with(crate::isa::Isa::Aarch64AppleAmx);
+        let tile = Some(sme_mmm_f32_32x32.name.as_str());
+        assert_eq!(f16_pick(sme, 32, 256, 64), tile);
+        assert_eq!(f16_pick(sme, 1024, 4096, 64), tile);
+        assert_eq!(f16_pick(amx, 512, 512, 512), tile);
+        assert_eq!(f16_pick(amx, 1024, 1024, 1024), tile);
+        assert_eq!(f16_pick(amx, 4096, 4096, 64), None);
+        assert_eq!(f16_pick(amx, 32, 512, 32), None);
+        assert_eq!(f16_pick(amx, 64, 2048, 24), tile);
+        assert_eq!(f16_pick(amx, 1024, 2048, 24), None);
+        assert_eq!(f16_pick(sme, 1024, 2048, 24), tile);
+        assert_eq!(f16_pick(sme, 64, 256, 8), None);
+        assert_eq!(f16_pick(sme, 256, 1024, 8), tile);
+        assert_eq!(f16_pick(sme, 768, 2304, 4), None);
+    }
 
     // Phase 1A correctness: AddMatMul + Clear + Store + Done on a few
     // shapes. Bypasses auto-tests (SME_OFF) by calling run/reference
@@ -342,7 +400,7 @@ mod tests {
     }
 
     /// f16 matmuls from 32 columns run on the f16 packing of the SME tile, narrower ones stay off
-    /// it.
+    /// it, down to 12 columns where there is no Apple AMX to take them.
     #[test]
     fn sme_f16_from_32_columns() -> TractResult<()> {
         use crate::mmm::Query;
@@ -351,7 +409,8 @@ mod tests {
             return Ok(());
         }
         let dispatch = crate::MmmDispatch::native();
-        for n in [1usize, 8, 31, 32, 512] {
+        let from = if crate::isa::native().has(crate::isa::Isa::Aarch64AppleAmx) { 32 } else { 12 };
+        for n in [1usize, 8, 11, 12, 31, 32, 512] {
             let query = Query {
                 weight: DatumType::F16.into(),
                 activation: DatumType::F16,
@@ -359,14 +418,36 @@ mod tests {
                 store: Some(DatumType::F16),
                 allow_extractor: true,
                 m: Some(4096),
-                k: Some(4096),
+                k: Some(512),
                 n: Some(n),
             };
             let (mmm, packing, _) = dispatch.pick(&query).context("no f16 kernel")?;
             let on_sme = (mmm.name(), packing) == (sme_mmm_f32_32x32.name.as_str(), 3);
-            assert_eq!(on_sme, n >= 32, "n={n} picked {}", mmm.name());
+            assert_eq!(on_sme, n >= from, "n={n} picked {}", mmm.name());
         }
         Ok(())
+    }
+
+    #[test]
+    fn sme_f16_unicast_f32_accumulator() -> TractResult<()> {
+        use crate::frame::mmm::tests::frame::f16_unicast_f32_accumulator;
+        let ker = &*sme_mmm_f32_32x32;
+        // The PP-OCRv5 recognizer's first failing fused matmul (issue #3699).
+        f16_unicast_f32_accumulator(ker, 3, 128, 240, 120)?;
+        f16_unicast_f32_accumulator(ker, 3, 35, 5, 37)
+    }
+
+    #[test]
+    fn f16_short_k_stays_off_sme() {
+        let isa = IsaSet::of_arch(crate::isa::Arch::Aarch64).with(crate::isa::Isa::Aarch64Sme);
+        let on_sme = |m: usize, k: usize, n: usize| {
+            let query = Query::plain(DatumType::F16, Some(m), Some(k), Some(n));
+            sme_preferred(&isa, DatumType::F16, &query, &[]).is_some()
+        };
+        assert!(!on_sme(32, 27, 3136));
+        assert!(!on_sme(96, 31, 64));
+        assert!(on_sme(96, 32, 64));
+        assert!(on_sme(128, 27, 64));
     }
 
     #[test]
@@ -620,5 +701,82 @@ mod tests {
         for (i, (got, exp)) in v.iter().zip(expected.iter()).enumerate() {
             assert_eq!(got, exp, "mismatch at idx {i}: got {got} expected {exp}");
         }
+    }
+
+    /// Requantization of `values`, the accumulators of one tile, to a row-major or column-major
+    /// i8 output, against [`Scaler`] for the products that reach the one-pass path and for those
+    /// that do not.
+    fn check_requant(values: &[i32], scaler: Scaler, by_rows: bool) -> TractResult<()> {
+        use crate::BinOp;
+        use crate::frame::mmm::{AsInputValue, FusedSpec};
+        use tract_data::internal::*;
+        let mmm: &dyn MatMatMul = &*sme_qmmm_i32_32x32;
+        let (a, b) = &mmm.packings()[1];
+        let zeros = Tensor::zero::<i8>(&[32, 4])?;
+        let a = a.prepare_one(&zeros, 1, 0)?;
+        let b = b.prepare_one(&zeros, 1, 0)?;
+        let values = tensor1(values).into_shape(&[32, 32])?;
+        let (zero_point, hi, lo) = (tensor0(3i32), tensor0(127i32), tensor0(-128i32));
+        let mut output = Tensor::zero::<i8>(&[32, 32])?;
+        let (m_axis, n_axis) = if by_rows { (0, 1) } else { (1, 0) };
+        unsafe {
+            mmm.run(
+                32,
+                32,
+                &[
+                    FusedSpec::AddMatMul {
+                        a: AsInputValue::Borrowed(&*a),
+                        b: AsInputValue::Borrowed(&*b),
+                        packing: 1,
+                    },
+                    FusedSpec::AddUnicast(
+                        mmm.c_view(Some(m_axis), Some(n_axis)).wrap(&mut values.clone().view_mut()),
+                    ),
+                    scaler.as_fused_spec(),
+                    FusedSpec::BinScalar(&zero_point, BinOp::Add),
+                    FusedSpec::BinScalar(&hi, BinOp::Min),
+                    FusedSpec::BinScalar(&lo, BinOp::Max),
+                    FusedSpec::Store(
+                        mmm.c_view(Some(m_axis), Some(n_axis)).wrap(&mut output.view_mut()),
+                    ),
+                ],
+            )?;
+        }
+        let expected: Vec<i8> = values
+            .try_as_plain_ram()?
+            .as_slice::<i32>()?
+            .iter()
+            .map(|v| (scaler * *v).wrapping_add(3).clamp(-128, 127) as i8)
+            .collect();
+        ensure!(
+            output.try_as_plain_ram()?.as_slice::<i8>()? == expected,
+            "{scaler:?} by_rows:{by_rows}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sme_qmmm_requantizes_like_scaler() -> TractResult<()> {
+        if !crate::isa::native().has(crate::isa::Isa::Aarch64Sme2) {
+            return Ok(());
+        }
+        // A multiplier of 1 << 30 makes every multiple of half a step a tie.
+        for mult in [1 << 30, 3 << 29, 1_431_655_765, i32::MAX, -(1 << 30), -1_431_655_765] {
+            for shift in [-3, 0, 1, 2, 3, 7, 12, 20, 30, 32] {
+                let scaler = Scaler::from_fuse_params(shift, RoundingPolicy::Even, mult);
+                let half_step = 1i64 << shift.clamp(0, 30);
+                let around: Vec<i32> =
+                    (-512..512i64).map(|i| (i / 4 * half_step + i % 4 - 1) as i32).collect();
+                let mut wide: Vec<i32> =
+                    (0..1024).map(|i: i32| i.wrapping_mul(0x9E37_79B1u32 as i32)).collect();
+                wide[..4].copy_from_slice(&[i32::MIN, i32::MAX, 0, -1]);
+                for values in [&around, &wide] {
+                    for by_rows in [true, false] {
+                        check_requant(values, scaler, by_rows)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

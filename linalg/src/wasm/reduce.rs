@@ -127,6 +127,7 @@ routine_reduce_rust!(wasm32;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use std::arch::wasm32::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use tract_data::internal::f16;
 
 // f16 orders correctly as sign-magnitude, so this monotone integer mapping lets i16x8_max
@@ -305,6 +306,4 @@ pub fn rms_norm_f32(buf: &mut [f32], eps: f32) {
     }
 }
 
-bail_stub!(wasm32; pub fn rms_norm_f32(&mut [f32], f32));
-
-submit_routine!(wasm32; RmsNormF32, RmsNorm, "wasm_rms_norm_f32", rms_norm_f32);
+submit_routine!(wasm32; RMS_NORM_F32, "wasm_rms_norm_f32", rms_norm_f32);

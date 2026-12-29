@@ -17,6 +17,7 @@
 // (Skylake-X, Cascade Lake, Ice Lake server prior to fp16 extension) keep
 // using `act_f16.rs`'s f32-roundtrip versions.
 
+#[cfg(target_arch = "x86_64")]
 use tract_data::internal::f16;
 
 // hardswish(x) = x * (clamp(x + 3, 0, 6) * (1/6)), scaled before the multiply by x
@@ -104,6 +105,7 @@ unsafe fn hardswish_f16_run(buf: &mut [f16]) {
             out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
             out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
         );
+        std::arch::x86_64::_mm256_zeroupper();
     }
 }
 
@@ -141,8 +143,7 @@ routine_ew_rust!(x86_64;
 
 settled!(
     X86_64Avx512Fp16,
-    LeakyRelu,
-    F16,
+    LEAKY_RELU_F16,
     x86_64_avx512_leaky_relu_f16_64n,
     "the native fp16 kernel above is the slower of the two on Sapphire Rapids: two f16 ops per \
      element do not saturate its fp16 port the way f32 mul and max saturate the f32 ones"
@@ -189,5 +190,6 @@ unsafe fn leaky_relu_f16_run(buf: &mut [f16], alpha: f16) {
             out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
             out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
         );
+        std::arch::x86_64::_mm256_zeroupper();
     }
 }

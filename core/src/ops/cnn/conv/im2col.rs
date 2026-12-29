@@ -94,6 +94,16 @@ impl ResolveTo<ConcreteGeometry> for SymbolicGeometry {
             packed_shape,
         })
     }
+
+    fn check(concrete: &ConcreteGeometry, input_full_shape: &[usize]) -> TractResult<()> {
+        ensure!(
+            &*concrete.pool.input_shape.shape == input_full_shape,
+            "Concrete im2col geometry expects input shape {:?}, got {:?}",
+            &*concrete.pool.input_shape.shape,
+            input_full_shape,
+        );
+        Ok(())
+    }
 }
 
 impl Im2Col {
@@ -183,9 +193,10 @@ impl EvalOp for Im2Col {
                         buf_align,
                     )?;
                     if zero_init {
-                        data.as_bytes_mut().fill(0);
+                        data.as_bytes_mut().expect("im2col packs numbers").fill(0);
                     } else if n % r != 0 {
-                        data.as_bytes_mut()[(n / r) * panel_bytes..].fill(0);
+                        data.as_bytes_mut().expect("im2col packs numbers")[(n / r) * panel_bytes..]
+                            .fill(0);
                     }
                     if n > 0 {
                         dispatch_copy_by_size!(Patcher::patch(dt)(
@@ -280,10 +291,12 @@ impl Patcher {
         // PackedI8K4 writes the SMOPA K=4-inner layout in the same single pass.
         let ptr = unsafe { pack.as_slice_mut_unchecked::<T>().as_mut_ptr() };
         if let Some(pf) = geo.out_format.downcast_ref::<PackedFormat>() {
-            let mut w = pf.write_with_k_outer(ptr, geo.k, geo.n);
+            // SAFETY: `pack` holds the whole packed matrix for `geo.out_format`, `k` and `n`.
+            let mut w = unsafe { pf.write_with_k_outer(ptr, geo.k, geo.n) };
             self.run::<T, _>(geo, input, g, pad_value, &mut w)
         } else if let Some(p4) = geo.out_format.downcast_ref::<PackedI8K4>() {
-            let mut w = p4.write_with_k_outer(ptr, geo.k, geo.n);
+            // SAFETY: `pack` holds the whole packed matrix for `geo.out_format`, `k` and `n`.
+            let mut w = unsafe { p4.write_with_k_outer(ptr, geo.k, geo.n) };
             self.run::<T, _>(geo, input, g, pad_value, &mut w)
         } else {
             bail!("Im2Col: unsupported packing format {:?}", geo.out_format)

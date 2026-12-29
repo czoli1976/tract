@@ -9,9 +9,9 @@ use crate::frame::element_wise_helper::TempBuffer;
 use crate::{BinFn, LADatum};
 
 // A unicast binary kernel from a `run` body. A leading arch ident is for bodies that are
-// inline arch asm or intrinsics, which will not even compile elsewhere: those builds get a
-// signature-matched panic stub instead, so the kernel struct exists everywhere.
-/// Declare a unicast routine: the kernel, its registry descriptor and its accuracy tests, from one
+// inline arch asm or intrinsics, which will not even compile elsewhere: only builds of that
+// arch emit the kernel and its tests, and the others file its routine as metadata alone.
+/// Declare a unicast routine: the kernel, its registry submission and its accuracy tests, from one
 /// statement. `op` is what the kernel computes, which is what the tests compare against, and `isa`
 /// says which machines may run it, and therefore which may test it.
 macro_rules! routine_unicast_rust {
@@ -35,8 +35,9 @@ macro_rules! routine_unicast_rust {
      $run:item, op($op:ident) $(, isa($($isa:ident),+))?) => {
         unicast_kernel!(@ $built; $ti, $ker, $nr, $alignment_items, $run);
         paste! {
-            submit_routine!($arch; [<Bin $ti:upper>], BinUnicast($op), $ker $(, isa($($isa),+))?);
-            #[cfg(test)]
+            submit_routine!($arch; [<UNICAST_ $op:upper _ $ti:upper>], stringify!($ker),
+                <$ker as $crate::unicast::UnicastKer<$ti>>::bin $(, isa($($isa),+))?);
+            #[cfg(all(test, $built))]
             mod [<test_ $ker:snake>] {
                 use super::*;
                 unicast_frame_tests!(
@@ -63,12 +64,6 @@ macro_rules! unicast_kernel {
     (@ $built:meta; $ti:ident, $func:ident, $nr:expr, $alignment_items:expr, $run:item) => {
         #[cfg($built)]
         unicast_kernel!($ti, $func, $nr, $alignment_items, $run);
-        #[cfg(not($built))]
-        unicast_kernel!($ti, $func, $nr, $alignment_items,
-            fn run(_a: &mut [$ti], _b: &[$ti]) {
-                panic!(concat!(stringify!($func), ": kernel not built for this target"))
-            }
-        );
     };
 
     ($ti: ident, $func: ident, $nr: expr, $alignment_items: expr, $run: item) => {
@@ -76,6 +71,14 @@ macro_rules! unicast_kernel {
             #[derive(Copy, Clone, Debug)]
             #[allow(non_camel_case_types)]
             pub struct $func;
+
+            const _: () = {
+                #[allow(unused_imports)]
+                use crate::frame::unicast::UnicastKer;
+                impl $func {
+                    $run
+                }
+            };
 
             impl crate::frame::unicast::UnicastKer<$ti> for $func {
                 #[inline(always)]
@@ -90,7 +93,10 @@ macro_rules! unicast_kernel {
                 fn alignment_items() -> usize {
                     $alignment_items
                 }
-                $run
+                #[inline(always)]
+                unsafe fn run(a: &mut [$ti], b: &[$ti]) {
+                    $func::run(a, b)
+                }
             }
         }
     };
@@ -106,7 +112,7 @@ where
 
 dyn_clone::clone_trait_object!(<T> Unicast<T> where T: Copy);
 
-#[derive(Debug, Clone, new)]
+#[derive(Debug, Clone)]
 pub struct UnicastImpl<K, T>
 where
     T: LADatum,
@@ -120,6 +126,13 @@ where
     T: LADatum,
     K: UnicastKer<T> + Clone,
 {
+    /// A runner over the kernel `K`.
+    ///
+    /// # Safety
+    /// The host CPU must support the instruction set `K` is registered for.
+    pub unsafe fn new() -> Self {
+        UnicastImpl { phantom: PhantomData }
+    }
 }
 impl<K, T> Unicast<T> for UnicastImpl<K, T>
 where
@@ -130,7 +143,9 @@ where
         K::name()
     }
     fn run(&self, a: &mut [T], b: &[T]) -> TractResult<()> {
-        unicast_with_alignment(a, b, |a, b| K::run(a, b), K::nr(), K::alignment_bytes())
+        // SAFETY: `new` is unsafe, its caller vouched for the instruction set, and the helper
+        // hands the kernel nr-sized aligned slices.
+        unicast_with_alignment(a, b, |a, b| unsafe { K::run(a, b) }, K::nr(), K::alignment_bytes())
     }
 }
 
@@ -144,8 +159,13 @@ where
     }
     fn alignment_items() -> usize;
     fn nr() -> usize;
-    fn run(a: &mut [T], b: &[T]);
-    fn bin() -> Box<BinFn> {
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for, and `a` and
+    /// `b` must be the same multiple of `nr()` items aligned to `alignment_bytes()`.
+    unsafe fn run(a: &mut [T], b: &[T]);
+    /// # Safety
+    /// The host CPU must support the instruction set this kernel is registered for.
+    unsafe fn bin() -> Box<BinFn> {
         Box::new(|a: &mut TensorViewMut, b: &TensorView| {
             let a = a.as_slice_mut::<T>()?;
             let b = b.as_slice::<T>()?;
@@ -158,7 +178,8 @@ where
                 a.len(),
                 b.len()
             );
-            let kernel = UnicastImpl::<Self, T>::new();
+            // SAFETY: `bin` is unsafe, its caller vouched for the instruction set.
+            let kernel = unsafe { UnicastImpl::<Self, T>::new() };
             for row in a.chunks_mut(b.len()) {
                 kernel.run(row, b)?;
             }
@@ -251,7 +272,8 @@ pub mod test {
         reference: impl Fn(T, T) -> T,
     ) -> TestCaseResult {
         crate::setup_test_logger();
-        let op = UnicastImpl::<K, T>::new();
+        // SAFETY: these tests run only where the host offers the kernel's instruction set.
+        let op = unsafe { UnicastImpl::<K, T>::new() };
         let expected = a.iter().zip(b.iter()).map(|(a, b)| (reference)(*a, *b)).collect::<Vec<_>>();
         op.run(a, b).unwrap();
         tensor1(a)

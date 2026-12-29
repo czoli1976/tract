@@ -24,11 +24,8 @@
 use nu_ansi_term::Color;
 use nu_ansi_term::Color::*;
 use tract_core::internal::*;
-use tract_data::prelude::DatumType;
 use tract_linalg::isa::IsaSet;
-use tract_linalg::routines::{
-    Func, RoutineFactory, Standing, best_for, declared, settled_why, standing,
-};
+use tract_linalg::routines::{AnyKind, Standing, kinds, settled_why, standing};
 
 /// Width of one machine column. A cell is one character; the header labels want the rest.
 const COLUMN: usize = 9;
@@ -42,29 +39,26 @@ const HOLLOW: &str = "◯";
 /// Width of the function-and-datum-type label opening a row.
 const ROW: usize = 20;
 
-/// The shape of kernel a descriptor is, which is what its factory arm already says. Rows are
-/// grouped by it so a reader compares like with like.
-fn family(factory: &RoutineFactory) -> (u8, &'static str) {
-    match factory {
-        RoutineFactory::F32(_) | RoutineFactory::F16(_) => (0, "element-wise"),
-        RoutineFactory::F32Param(_) | RoutineFactory::F16Param(_) => {
-            (1, "element-wise, scalar parameter")
-        }
-        RoutineFactory::F32Reduce(_) | RoutineFactory::F16Reduce(_) => (2, "reduction"),
-        RoutineFactory::F32MapReduce(_) => (3, "map-reduction"),
-        RoutineFactory::RmsNormF32 { .. } | RoutineFactory::SoftmaxRowsF32 { .. } => {
-            (4, "fused row-wise")
-        }
-        RoutineFactory::LutU8 { .. } => (5, "look-up table"),
-        RoutineFactory::BinF32 { .. }
-        | RoutineFactory::BinF16 { .. }
-        | RoutineFactory::BinBF16 { .. } => (6, "binary"),
-        RoutineFactory::DepthwiseWF32 { .. }
-        | RoutineFactory::DepthwiseCF32 { .. }
-        | RoutineFactory::DepthwiseWF16 { .. }
-        | RoutineFactory::DepthwiseCF16 { .. } => (7, "depthwise"),
-        RoutineFactory::ConvW4F32 { .. } => (8, "convolution"),
-    }
+/// The kernel families, in the order the matrix groups its rows.
+const FAMILIES: [&str; 11] = [
+    "element-wise",
+    "element-wise, scalar parameter",
+    "reduction",
+    "map-reduction",
+    "fused row-wise",
+    "look-up table",
+    "binary",
+    "depthwise",
+    "convolution",
+    "pooling",
+    "data movement",
+];
+
+/// One row of the matrix: a kind, which is one function at one datum type.
+type Row = &'static dyn AnyKind;
+
+fn label(row: Row) -> String {
+    format!("{}/{:?}", row.name(), row.dt())
 }
 
 /// The architecture a column belongs to, short enough for a column: what the tree is named after,
@@ -106,16 +100,11 @@ fn centre_in(text: &str, w: usize) -> String {
     format!("{text:^w$}")
 }
 
-/// Every distinct pair a tree implements, grouped by kernel shape then named in a stable order.
-fn rows() -> Vec<(Func, DatumType, u8, &'static str)> {
-    let mut rows: Vec<(Func, DatumType, u8, &'static str)> = declared()
-        .map(|r| {
-            let (order, group) = family(&r.factory);
-            (r.func, r.dt(), order, group)
-        })
-        .collect();
-    rows.sort_by_key(|(func, dt, order, _)| (*order, func.name(), format!("{dt:?}")));
-    rows.dedup_by_key(|(func, dt, _, _)| (*func, *dt));
+/// Every kind, grouped by family then named in a stable order.
+fn rows() -> Vec<Row> {
+    let mut rows: Vec<Row> = kinds().collect();
+    let order = |family: &str| FAMILIES.iter().position(|f| *f == family).unwrap_or(FAMILIES.len());
+    rows.sort_by_key(|row| (order(row.family()), row.name(), format!("{:?}", row.dt())));
     rows
 }
 
@@ -178,14 +167,14 @@ pub fn dump(isa: Option<&str>) -> TractResult<()> {
     header(&cols, chosen);
 
     let mut group = "";
-    for (func, dt, _, this_group) in &rows {
-        if *this_group != group {
-            group = this_group;
+    for row in &rows {
+        if row.family() != group {
+            group = row.family();
             println!("{}", DarkGray.paint(format!("── {group} ──")));
         }
-        print!("{:<ROW$}", format!("{}/{dt:?}", func.name()));
+        print!("{:<ROW$}", label(*row));
         for (i, (_, isa)) in cols.iter().enumerate() {
-            let standing = standing(*func, *dt, isa);
+            let standing = standing(*row, isa);
             let cell =
                 centre_in(if standing == Standing::Missing { HOLLOW } else { FILLED }, COLUMN);
             if i == chosen {
@@ -202,20 +191,20 @@ pub fn dump(isa: Option<&str>) -> TractResult<()> {
 }
 
 /// Every kernel one machine runs, named, and what closed the cells that are closed.
-fn machine_list(machine: &IsaSet, rows: &[(Func, DatumType, u8, &'static str)]) {
+fn machine_list(machine: &IsaSet, rows: &[Row]) {
     println!();
     println!("{}", White.bold().paint(format!("# {}", machine_name(machine))));
     println!("  {}", DarkGray.paint("--isa takes any machine named above"));
     let mut group = "";
-    for (func, dt, _, this_group) in rows {
-        if *this_group != group {
-            group = this_group;
+    for row in rows {
+        if row.family() != group {
+            group = row.family();
             println!("{}", DarkGray.paint(format!("── {group} ──")));
         }
-        let standing = standing(*func, *dt, machine);
-        let kernel = best_for(*func, *dt, machine).map_or("—", |r| r.name());
-        let pair = format!("{}/{dt:?}", func.name());
-        match settled_why(*func, *dt, machine) {
+        let standing = standing(*row, machine);
+        let kernel = row.best_for(machine).map_or("—", |c| c.name);
+        let pair = label(*row);
+        match settled_why(*row, machine) {
             Some(why) => println!(
                 "  {pair:<ROW$}{} {}",
                 ink(standing).paint(format!("{kernel:<38}")),

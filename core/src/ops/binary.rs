@@ -9,7 +9,6 @@ use tract_linalg::{BinFn, BinOp};
 
 use super::math::{Add, Div, DivF, Max, Min, Mul, Sub};
 use super::{cast::cast, math::SubF};
-use tract_linalg::routines::Func;
 
 pub trait BinMiniOp:
     fmt::Debug + dyn_clone::DynClone + DynEq + Send + Sync + 'static + Downcast
@@ -176,7 +175,13 @@ impl TypedBinOp {
             .map(|d| d.reduce())
     }
 
-    fn combine_uniform_tdim_with_konst(&self, a: &TDim, konst: &Tensor) -> Option<TDim> {
+    /// The expression of `a` combined with a constant scalar, its left operand if `konst_first`.
+    fn combine_uniform_tdim_with_konst(
+        &self,
+        a: &TDim,
+        konst: &Tensor,
+        konst_first: bool,
+    ) -> Option<TDim> {
         if konst.len() != 1 {
             return None;
         }
@@ -192,7 +197,12 @@ impl TypedBinOp {
                 None
             };
         if let Some(b) = b_int {
-            return self.combine_uniform_tdim(a, &TDim::Val(b));
+            let b = TDim::Val(b);
+            return if konst_first {
+                self.combine_uniform_tdim(&b, a)
+            } else {
+                self.combine_uniform_tdim(a, &b)
+            };
         }
         // Mul by reciprocal of integer (e.g. ×0.5 → Div(a, 2))
         if self.0.neutral_element() == Some(1)
@@ -230,13 +240,13 @@ impl TypedOp for TypedBinOp {
         }
         // Fallback: one side has uniform_tdim, the other is a scalar constant
         if fact.uniform_tdim.is_none() {
-            for (expr, konst_fact) in [
-                (inputs[0].uniform_tdim.as_ref(), inputs[1]),
-                (inputs[1].uniform_tdim.as_ref(), inputs[0]),
+            for (expr, konst_fact, konst_first) in [
+                (inputs[0].uniform_tdim.as_ref(), inputs[1], false),
+                (inputs[1].uniform_tdim.as_ref(), inputs[0], true),
             ] {
                 let Some(a) = expr else { continue };
                 let Some(konst) = konst_fact.konst.as_ref() else { continue };
-                fact.uniform_tdim = self.combine_uniform_tdim_with_konst(a, konst);
+                fact.uniform_tdim = self.combine_uniform_tdim_with_konst(a, konst, konst_first);
                 if fact.uniform_tdim.is_some() {
                     break;
                 }
@@ -399,7 +409,7 @@ impl TypedOp for TypedBinOp {
 
             let dt = model.node_input_facts(node.id)?[0].datum_type;
             if by_scalar_should_be_efficient & can_eval_in_a & !op_is_quant {
-                rule_if_some!(func = Func::BinByScalar(actual_linalg_op).bin(dt));
+                rule_if_some!(func = tract_linalg::routines::by_scalar(actual_linalg_op, dt));
                 let eval_fn = Arc::from(func);
                 return Ok(Some(
                     TypedModelPatch::replace_single_op(
@@ -417,7 +427,7 @@ impl TypedOp for TypedBinOp {
             }
 
             if unicast_should_be_efficient & can_eval_in_a & !op_is_quant {
-                rule_if_some!(func = Func::BinUnicast(actual_linalg_op).bin(dt));
+                rule_if_some!(func = tract_linalg::routines::unicast(actual_linalg_op, dt));
                 let eval_fn = Arc::from(func);
                 return Ok(Some(
                     TypedModelPatch::replace_single_op(
@@ -433,6 +443,14 @@ impl TypedOp for TypedBinOp {
 
         Ok(None)
     }
+
+    fn fuse(&self, model: &TypedModel, node: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        if self.0.is::<crate::ops::quant::Scale>() {
+            return crate::ops::quant::fuse_requantize(model, node);
+        }
+        Ok(None)
+    }
+
     as_op!();
 }
 
@@ -594,19 +612,20 @@ fn declutter_absorbing(
     node: &TypedNode,
     mini_op: &dyn BinMiniOp,
 ) -> TractResult<Option<TypedModelPatch>> {
-    if let Some(uniform) = crate::ops::binary::one_input_is_uniform(model, node)? {
-        let is_absorbing = mini_op
-            .absorbing_element()
-            .map(|absorb| tensor0(absorb).close_enough(&uniform.uni, false).is_ok())
-            .unwrap_or(false);
-        if is_absorbing {
+    if let Some(absorb_val) = mini_op.absorbing_element() {
+        let is_absorbing =
+            |uniform: &Arc<Tensor>| tensor0(absorb_val).close_enough(uniform, false).is_ok();
+        let input_facts = model.node_input_facts(node.id)?;
+        if let Some(uni_inlet) =
+            input_facts.iter().position(|fact| fact.uniform.as_ref().is_some_and(is_absorbing))
+        {
             let output_fact = model.outlet_fact(node.id.into())?;
             let output_dt = output_fact.datum_type;
             let output_shape = output_fact.shape.clone();
-            let uni_inlet = if uniform.left_is_uniform { 0 } else { 1 };
-            let uni_input_shape = &model.outlet_fact(node.inputs[uni_inlet])?.shape;
             // Fast path: shapes and types match — shunt the absorbing input directly.
-            if uni_input_shape == &output_shape && uniform.uni.datum_type() == output_dt {
+            if input_facts[uni_inlet].shape == output_shape
+                && input_facts[uni_inlet].datum_type == output_dt
+            {
                 return Ok(Some(TypedModelPatch::rewire(
                     model,
                     &[node.inputs[uni_inlet]],
@@ -617,7 +636,6 @@ fn declutter_absorbing(
             // General path: create a constant encoded in the output type.
             // This handles both shape mismatches and quantization mismatches
             // (e.g. absorbing input is QU8(Z:61 S:1) but output is QU8(Z:0 S:0.5)).
-            let absorb_val = mini_op.absorbing_element().unwrap();
             let absorbing_const =
                 tensor0(absorb_val as f32).cast_to_dt(output_dt)?.into_owned().into_arc_tensor();
             let mut patch = TypedModelPatch::default();
@@ -676,19 +694,20 @@ fn find_most_efficient_config(
         // element count, not the group. Requiring >= 2 also confirms b really has
         // a trailing unary axis, which identical shapes satisfy only vacuously.
         let total_elements = a_shape.iter().product::<TDim>();
-        let by_scalar_should_be_efficient =
-            gt_tdim(num_by_scalar_elements.clone(), min_num_elements)
-                || (by_scalar_is_possible
-                    && gt_tdim(num_by_scalar_elements, 2)
-                    && gt_tdim(total_elements, 256));
-        let unicast_should_be_efficient = gt_tdim(num_unicast_elements, min_num_elements);
+        let by_scalar_should_be_efficient = is_large(&num_by_scalar_elements, min_num_elements)
+            || (by_scalar_is_possible
+                && is_large(&num_by_scalar_elements, 2)
+                && is_large(&total_elements, 256));
+        let unicast_should_be_efficient = is_large(&num_unicast_elements, min_num_elements);
         return Ok((by_scalar_should_be_efficient, unicast_should_be_efficient));
     }
     Ok((false, false))
 }
 
-pub fn gt_tdim(x: TDim, min_val: i64) -> bool {
-    TDim::Val(min_val).mini(x).as_i64().is_some_and(|v| v == min_val)
+/// Whether there are at least `min` elements. A number that depends on a symbol, as the length of
+/// a sequence, counts as large: the guess is only wrong for a tensor too small to matter.
+fn is_large(elements: &TDim, min: i64) -> bool {
+    elements.as_i64().is_none_or(|elements| elements >= min)
 }
 
 #[derive(Clone)]
@@ -741,8 +760,7 @@ impl EvalOp for OptBinByScalar {
         // Same as OptBinUnicast: the fast path uses at_prefix + as_slice_mut
         // and relies on natural C-order strides for the slice math. Fall back
         // to the generic eval if either operand has non-natural strides or a
-        // storage size that doesn't match its declared shape (e.g. after
-        // Tensor::insert_axis which leaves non-natural strides behind).
+        // storage size that doesn't match its declared shape.
         let a_natural = a.len() == a.shape().iter().product::<usize>()
             && a.strides() == &*Tensor::natural_strides(a.shape());
         let b_natural = b.len() == b.shape().iter().product::<usize>()
@@ -772,7 +790,7 @@ impl EvalOp for OptBinByScalar {
         // A short period would mean one kernel dispatch per handful of elements,
         // which costs far more than the arithmetic. Read b's scalar straight out
         // of place instead, one pass, no broadcast buffer.
-        if period > 1 && period < 16 && repeat_broadcast(self.linalg_op, &mut a, &b, period)? {
+        if period > 0 && period < 16 && repeat_broadcast(self.linalg_op, &mut a, &b, period)? {
             return Ok(tvec!(a.into_tvalue()));
         }
         tract_linalg::multithread::par_bin(&*self.eval_fn, &mut a, &b, period, BShare::PerBlock)?;
@@ -878,13 +896,11 @@ impl EvalOp for OptBinUnicast {
         // The unicast fast path indexes each input's storage via at_prefix +
         // as_slice_mut, which uses `strides[i-1]` to size the resulting slice
         // (data/src/tensor/view.rs:99). That formula only matches ∏(shape[i..])
-        // when the tensor has natural C-order strides. Producers like
-        // Tensor::insert_axis leave non-natural strides on a tensor (e.g.
-        // shape `[1, 1, 640]` with strides `[1, 1, 1]` after two insert_axis
-        // on a `[640]` tensor), which silently breaks the slice math. Fall
-        // back to the generic broadcasting eval when either operand is not in
-        // natural strides (or has a storage size that doesn't match the
-        // declared shape).
+        // when the tensor has natural C-order strides: others, such as shape
+        // `[1, 1, 640]` with strides `[1, 1, 1]`, silently break the slice
+        // math. Fall back to the generic broadcasting eval when either operand
+        // is not in natural strides (or has a storage size that doesn't match
+        // the declared shape).
         let a_natural = a.len() == a.shape().iter().product::<usize>()
             && a.strides() == &*Tensor::natural_strides(a.shape());
         let b_natural = b.len() == b.shape().iter().product::<usize>()
@@ -1032,7 +1048,7 @@ fn eval_bin_chain_step(step: &OptBinChainStep, a: TValue, b: TValue) -> TractRes
         }
         BShare::PerBlock => {
             let period = a.len().checked_div(b.len().max(1)).unwrap_or(0);
-            if period > 1 && period < 16 && repeat_broadcast(step.linalg_op, &mut a, &b, period)? {
+            if period > 0 && period < 16 && repeat_broadcast(step.linalg_op, &mut a, &b, period)? {
                 return Ok(a.into_tvalue());
             }
             tract_linalg::multithread::par_bin(
@@ -1603,10 +1619,68 @@ pub(crate) fn one_input_is_uniform(
 mod tests {
     use super::*;
 
+    /// The zero point by column of symmetric weights, times the sum of each row.
+    #[test]
+    fn a_row_of_zeros_absorbs_a_column() -> TractResult<()> {
+        use crate::ops::math::{mul, sub};
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let product = model.add_source("product", i32::fact(dims!(s, 4)))?;
+        let sums = model.add_source("sums", i32::fact(dims!(s, 1)))?;
+        let zeros = model.add_const("zeros", Tensor::zero::<i32>(&[1, 4])?)?;
+        let term = model.wire_node("term", mul(), &[zeros, sums])?;
+        let output = model.wire_node("output", sub(), &[product, term[0]])?;
+        model.select_output_outlets(&output)?;
+        let model = model.into_decluttered()?;
+        assert!(!model.nodes.iter().any(|n| n.op_is::<TypedBinOp>()), "{model}");
+        let product = tensor2(&[[1, 2, 3, 4], [5, 6, 7, 8]]);
+        let found = model
+            .into_runnable()?
+            .run(tvec!(product.clone().into_tvalue(), tensor2(&[[9], [10]]).into_tvalue()))?;
+        found[0].close_enough(&product, Approximation::Exact)
+    }
+
+    /// The scores of an attention over a sequence of any length: scaled, biased by query, summed.
+    #[test]
+    fn symbolic_sizes_run_on_the_linalg_kernels() -> TractResult<()> {
+        use crate::ops::math::{add, mul};
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let scores = model.add_source("scores", f32::fact(dims!(3, s, s)))?;
+        let scale = model.add_source("scale", f32::fact(dims!(1, 1, 1)))?;
+        let bias = model.add_source("bias", f32::fact(dims!(3, s, 1)))?;
+        let others = model.add_source("others", f32::fact(dims!(3, s, s)))?;
+        let scaled = model.wire_node("scaled", mul(), &[scores, scale])?[0];
+        let biased = model.wire_node("biased", add(), &[scores, bias])?[0];
+        let sum = model.wire_node("sum", add(), &[scores, others])?[0];
+        model.select_output_outlets(&[scaled, biased, sum])?;
+        let optimized = model.clone().into_optimized()?;
+        assert!(optimized.nodes.iter().all(|n| !n.op_is::<TypedBinOp>()), "{optimized}");
+        let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
+        for s in [0, 1, 2, 17, 40] {
+            let tensor = |shape: &[usize], step: f32| -> TractResult<TValue> {
+                let len = shape.iter().product::<usize>();
+                let items: Vec<f32> = (0..len).map(|i| i as f32 * step - 1.).collect();
+                Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+            };
+            let inputs = tvec!(
+                tensor(&[3, s, s], 0.25)?,
+                tensor(&[1, 1, 1], 1.)?,
+                tensor(&[3, s, 1], 0.5)?,
+                tensor(&[3, s, s], 0.75)?,
+            );
+            let expected = model.run(inputs.clone())?;
+            let found = optimized.run(inputs)?;
+            for (expected, found) in expected.iter().zip(found.iter()) {
+                expected.close_enough(found, Approximation::Exact)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Reproducer for the OptBinUnicast panic seen on Nemotron decoder CI
-    /// (cuda-lovelace + Darwin). A 1-D tensor that goes through `insert_axis`
-    /// twice ends up with declared shape `[1, 1, 640]` but strides `[1, 1, 1]`
-    /// instead of the natural `[640, 640, 1]`. TensorView::at_prefix then
+    /// (cuda-lovelace + Darwin): a tensor of shape `[1, 1, 640]` with strides
+    /// `[1, 1, 1]` instead of the natural `[640, 640, 1]`. TensorView::at_prefix then
     /// returns a view whose `len()` reads `strides[1] = 1`, so the unicast
     /// kernel sees `a.len = 1, b.len = 640` and OOBs into the tile buffer.
     ///
@@ -1616,27 +1690,18 @@ mod tests {
     /// `BinMiniOp::eval` and produces correct output.
     #[test]
     fn opt_bin_unicast_falls_back_on_non_natural_strides() {
-        // Construct `a` the way the LSTM bias path does: build a 640-element
-        // 1-D tensor, then insert two leading unit dims.
         let a_data: Vec<f32> = (0..640).map(|i| i as f32).collect();
         let mut a = tensor1(&a_data);
-        a.insert_axis(0).unwrap();
-        a.insert_axis(0).unwrap();
-        assert_eq!(a.shape(), &[1, 1, 640]);
-        assert_eq!(a.strides(), &[1, 1, 1]);
+        // SAFETY: the same 640 items, contiguous along the last axis; the strides of the two unit axes
+        // are never walked. No safe constructor makes such strides.
+        unsafe { a.set_geometry_unchecked(&[1, 1, 640], &[1, 1, 1]) };
         assert_ne!(a.strides(), &*Tensor::natural_strides(a.shape()));
 
         // `b` is a normal contiguous tensor of the same declared shape.
         let b_data: Vec<f32> = vec![1.0; 640];
-        let mut b = tensor1(&b_data);
-        b.insert_axis(0).unwrap();
-        b.insert_axis(0).unwrap();
-        // Reset b to natural strides so we exercise only the a-broken path
-        // and let the b-side go through cleanly.
-        b = b.into_shape(&[1, 1, 640]).unwrap();
+        let b = tensor1(&b_data).into_shape(&[1, 1, 640]).unwrap();
 
-        let linalg_fn = Func::BinUnicast(BinOp::Add)
-            .bin(f32::datum_type())
+        let linalg_fn = tract_linalg::routines::unicast(BinOp::Add, f32::datum_type())
             .expect("f32 unicast Add kernel available");
         let op = OptBinUnicast { binop: Box::new(Add), eval_fn: Arc::from(linalg_fn) };
 
@@ -1660,8 +1725,7 @@ mod tests {
     fn zero_sized_outer_dim_is_a_noop() {
         let a = Tensor::zero::<f32>(&[0, 4, 8]).unwrap();
         let b = Tensor::zero::<f32>(&[0, 4, 1]).unwrap();
-        let linalg_fn = Func::BinByScalar(BinOp::Add)
-            .bin(f32::datum_type())
+        let linalg_fn = tract_linalg::routines::by_scalar(BinOp::Add, f32::datum_type())
             .expect("f32 by_scalar Add kernel available");
         let op = OptBinByScalar {
             binop: Box::new(Add),
@@ -1674,8 +1738,7 @@ mod tests {
 
         let a = Tensor::zero::<f32>(&[0, 4, 16]).unwrap();
         let b = Tensor::zero::<f32>(&[1, 4, 16]).unwrap();
-        let linalg_fn = Func::BinUnicast(BinOp::Add)
-            .bin(f32::datum_type())
+        let linalg_fn = tract_linalg::routines::unicast(BinOp::Add, f32::datum_type())
             .expect("f32 unicast Add kernel available");
         let op = OptBinUnicast { binop: Box::new(Add), eval_fn: Arc::from(linalg_fn) };
         let out =
@@ -1710,6 +1773,34 @@ mod tests {
         assert!(decluttered.nodes().iter().all(|n| n.op_as::<TypedBinOp>().is_none()));
         let after = decluttered.into_runnable()?.run(input)?;
         assert_eq!(&*before[0], &*after[0]);
+        Ok(())
+    }
+
+    /// `0 - i >= 1` holds at no position `i`, `i - 0 >= 1` at every one but the first.
+    #[test]
+    fn a_constant_keeps_its_side_in_expressions() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let len = model.symbols.sym("S").to_dim();
+        let data = model.add_source("data", f32::fact(std::slice::from_ref(&len)))?;
+        let mut bounds = tvec!();
+        for (name, bound) in [("start", 0.to_dim()), ("end", len.clone()), ("step", 1.to_dim())] {
+            bounds.push(model.add_const(name, tensor0(bound))?);
+        }
+        let i = model.wire_node("i", crate::ops::array::Range::new(len), &bounds)?;
+        let i = model.wire_node("i.f32", crate::ops::cast::cast(f32::datum_type()), &i)?[0];
+        let zero = model.add_const("zero", tensor1(&[0f32]))?;
+        let one = model.add_const("one", tensor1(&[1f32]))?;
+        let minus_i = model.wire_node("minus_i", crate::ops::math::sub(), &[zero, i])?[0];
+        let cond = model.wire_node(
+            "cond",
+            TypedBinOp(crate::ops::logic::comp_gte(), None),
+            &[minus_i, one],
+        )?[0];
+        let output = model.wire_node("output", crate::ops::logic::Iff, &[cond, data, zero])?;
+        model.select_output_outlets(&output)?;
+        let input = tensor1(&[1f32, 2.0, 3.0]);
+        let output = model.into_decluttered()?.into_runnable()?.run(tvec!(input.into()))?;
+        assert_eq!(&*output[0], &tensor1(&[0f32; 3]));
         Ok(())
     }
 }

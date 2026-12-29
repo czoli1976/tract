@@ -16,6 +16,7 @@ mod fuse;
 
 mod act;
 mod act_f32;
+mod blocked_conv;
 mod by_scalar;
 mod depthwise;
 #[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
@@ -28,15 +29,22 @@ mod mmm_i32;
 mod reduce;
 mod softmax_rows;
 
+#[cfg(target_feature = "relaxed-simd")]
 pub use act::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use act_f32::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use by_scalar::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use depthwise::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use exp::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use ln::*;
 pub use mmm_f32_gemm::*;
 pub use mmm_f32_gemv::*;
 pub use mmm_i32::*;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use softmax_rows::*;
 
 /// Every kernel this tier names must be one written for wasm: its answer is held to the suitable
@@ -98,6 +106,7 @@ pub fn isa_set() -> crate::isa::IsaSet {
         <wasm_min_by_scalar_f32_16n as crate::frame::element_wise::ElementWiseKer<f32, f32>>::run
             as *const (),
         softmax_rows::softmax_rows_f32 as *const (),
+        blocked_conv::blocked_conv_f32 as *const (),
     ));
     if cfg!(target_feature = "relaxed-simd") {
         set = set.with(Isa::Wasm32RelaxedSimd);

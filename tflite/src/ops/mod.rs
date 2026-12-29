@@ -59,24 +59,48 @@ fn wire_fused_activation(
     }
 }
 
+/// The input, kernel and bias of a linear operator, whose bias is optional.
+///
+/// An omitted bias is replaced by `output_channels` zeros.
+fn linearops_inputs(op: &mut DeserOp, output_channels: usize) -> TractResult<TVec<OutletId>> {
+    let mut inputs: TVec<OutletId> = op.inputs.into();
+    if inputs.len() == 2 {
+        let input_dt = op.ctx.target.outlet_fact(inputs[0])?.datum_type;
+        let bias_dt = if input_dt.is_quantized() { i32::datum_type() } else { input_dt };
+        let name = op.ctx.target.unique_name(format!("{}.zero_bias", op.prefix));
+        let bias = Tensor::zero_dt(bias_dt, &[output_channels])?;
+        inputs.push(op.ctx.target.add_const(name, bias)?);
+    }
+    ensure!(inputs.len() == 3, "Expected 2 or 3 inputs, got {}", inputs.len());
+    Ok(inputs)
+}
+
 fn linearops_quantization_suport(
     op: &mut DeserOp,
     input: &TypedFact,
     inputs: &mut TVec<OutletId>,
 ) -> TractResult<Option<DatumType>> {
-    if op.output_facts[0].datum_type.is_quantized() {
+    if op.output_fact(0)?.datum_type.is_quantized() {
         let p = &op.prefix;
-        let iqp = input.datum_type.qparams().unwrap();
-        let oqp = op.output_facts[0].datum_type;
-        let k_input = op.flat.inputs().unwrap().get(1);
-        let k_tensor = op.ctx.subgraph.tensors().unwrap().get(k_input as usize);
-        let k_qp = k_tensor.quantization().unwrap();
-        let k_scale = if k_qp.scale().unwrap().len() > 1 {
-            rctensor1(&k_qp.scale().unwrap().iter().collect_vec())
-        } else {
-            rctensor0(k_qp.scale().unwrap().get(0))
+        let iqp = input.datum_type.qparams().context("Quantized output needs a quantized input")?;
+        let oqp = op.output_fact(0)?.datum_type;
+        let flat_inputs = op.flat.inputs().context("TFLite operator has no inputs")?;
+        ensure!(flat_inputs.len() > 1, "Quantized linear operator needs a kernel input");
+        let k_tensor = crate::tensors::flat_tensor(op.ctx.subgraph, flat_inputs.get(1))?;
+        let k_qp = k_tensor.quantization().context("Quantized operator with unquantized kernel")?;
+        let k_scale = k_qp.scale().context("Quantized kernel without scale")?;
+        let k_scale = match k_scale.len() {
+            0 => bail!("Quantized kernel without scale"),
+            1 => rctensor0(k_scale.get(0)),
+            _ => rctensor1(&k_scale.iter().collect_vec()),
         };
-        let k_zp = k_qp.zero_point().unwrap().iter().map(|i| i as i32).collect_vec();
+        let k_zp = k_qp
+            .zero_point()
+            .context("Quantized kernel without zero point")?
+            .iter()
+            .map(|i| i as i32)
+            .collect_vec();
+        ensure!(!k_zp.is_empty(), "Quantized kernel without zero point");
         let k_zp = if k_zp.iter().all_equal() { tensor0(k_zp[0]) } else { tensor1(&k_zp) };
         inputs.push(op.ctx.target.add_const(format!("{p}.i0"), rctensor0(iqp.zp_scale().0))?);
         inputs.push(op.ctx.target.add_const(format!("{p}.iscale"), rctensor0(iqp.zp_scale().1))?);

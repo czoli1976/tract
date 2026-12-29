@@ -1,4 +1,5 @@
 pub mod bf16_bin;
+pub mod blocked_conv;
 pub mod by_scalar;
 pub mod erf;
 pub mod exp;
@@ -7,7 +8,10 @@ pub mod hardswish;
 pub mod leaky_relu;
 pub mod ln;
 pub mod lut;
+pub mod max_pool;
 pub mod mmm;
+pub mod nearest_upsample;
+pub mod panel_sum;
 pub mod reduce;
 pub mod rms_norm;
 pub mod rounding;

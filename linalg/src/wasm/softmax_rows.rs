@@ -2,8 +2,11 @@
 /// row: the row max, `exp(x - max)` with the same arithmetic as the generic `Softmax2` kernel's
 /// simd128 path, summed in its order, then a multiply by `1 / sum`; a row holding a NaN comes out
 /// all NaN, as through the per-row kernels.
+///
+/// # Safety
+/// `row_len` must be a non-zero multiple of 4.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
+pub unsafe fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
     use std::arch::wasm32::*;
     debug_assert!(row_len > 0 && row_len.is_multiple_of(4));
 
@@ -214,24 +217,22 @@ pub fn softmax_rows_f32(buf: &mut [f32], row_len: usize) {
     }
 }
 
-bail_stub!(wasm32; pub fn softmax_rows_f32(&mut [f32], usize));
-
-submit_routine!(wasm32; SoftmaxRowsF32, SoftmaxRows, "wasm_simd128_softmax_rows_f32", softmax_rows_f32);
+submit_routine!(wasm32; SOFTMAX_ROWS_F32, "wasm_simd128_softmax_rows_f32", softmax_rows_f32);
 
 #[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
 mod tests {
     use super::*;
-    use crate::routines::Func;
+    use crate::routines::{MUL_BY_SCALAR_F32, REDUCE_MAX_F32, SOFTMAX2_F32};
 
     /// The per-row kernels the softmax op runs without this one.
     fn per_row(buf: &mut [f32], row_len: usize) {
-        let max = Func::ReduceMax.reduce_f32().unwrap();
-        let exp_sum = Func::Softmax2.map_reduce_f32().unwrap();
-        let scale = Func::MulByScalar.ew_f32_param().unwrap();
+        let max = REDUCE_MAX_F32.reduce();
+        let exp_sum = SOFTMAX2_F32.map_reduce();
+        let scale = MUL_BY_SCALAR_F32.ew();
         for row in buf.chunks_mut(row_len) {
-            let m = max.run(row).unwrap();
-            let s = exp_sum.run_with_params(row, m).unwrap();
-            scale.run_with_params(row, s.recip()).unwrap();
+            let m = max.run(row);
+            let s = exp_sum.run_with_params(row, m);
+            scale.run_with_params(row, s.recip());
         }
     }
 
@@ -248,7 +249,10 @@ mod tests {
                 let mut want = base.clone();
                 per_row(&mut want, row_len);
                 let mut got = base.clone();
-                softmax_rows_f32(&mut got, row_len);
+                // SAFETY: every row length here is a non-zero multiple of 4.
+                unsafe {
+                    softmax_rows_f32(&mut got, row_len);
+                }
                 assert_eq!(bits(&got), bits(&want), "rows={rows} row_len={row_len}");
             }
         }
@@ -265,7 +269,10 @@ mod tests {
         let mut want = base.clone();
         per_row(&mut want, row_len);
         let mut got = base.clone();
-        softmax_rows_f32(&mut got, row_len);
+        // SAFETY: every row length here is a non-zero multiple of 4.
+        unsafe {
+            softmax_rows_f32(&mut got, row_len);
+        }
         assert!(got[..row_len].iter().all(|x| x.is_nan()));
         for r in 1..4 {
             let (g, w) = (&got[r * row_len..][..row_len], &want[r * row_len..][..row_len]);

@@ -45,6 +45,11 @@ them on any conflict.
 ## How to change a model
 - Use `TypedModelPatch` / `Rewriter` / `ModelTransform`. Do NOT hand-roll
   model-walk loops or rebuild a fresh TypedModel.
+- Guard every rule body — `declutter` / `fuse` / `codegen` hooks, `Rewriter`
+  closures, and matcher helpers returning `TractResult<Option<_>>` — with
+  `rule_if!` / `rule_if_some!` / `rule_if_let!` (`core/src/transform.rs`), one
+  condition per guard. No hand-written `return Ok(None)` or
+  `let … else { return Ok(None) }`.
 - Don't touch `pulse` / `pulse-opl` casually — subtle streaming invariants.
 
 ## Inspecting a model
@@ -64,9 +69,28 @@ them on any conflict.
   real model round-trips.
 
 ## Idioms / avoid
+- tract aims at being panic-free for whatever a caller controls. The line is
+  the one `SECURITY.md` draws: a panic that a model file, an input or an
+  argument can trigger through the facade (`api/rs`) or the C or Python
+  bindings is a bug. Validate where the value enters and return an error
+  (`ensure!`, `bail!`, `?`, checked arithmetic). Invariants tract establishes
+  itself (registry contents, kernel contracts, shapes checked upstream) are not
+  error cases: state them with `expect` or `unreachable!` naming the invariant,
+  and keep `Result`s and checks off hot paths for failures that cannot happen.
+  An implementation-crate item may rely on preconditions the facade
+  establishes; state them in its doc comment. A test must not rely on a panic
+  tract happens to have; to exercise panic handling, raise the panic in the
+  test.
 - No new `unsafe` outside linalg kernels without explicit permission.
   `shunt_outside_unchecked` is a last resort, for surgical patches whose safety
   is locally obvious; reach for safe alternatives first.
+- Platform-specific CPU code lives in linalg: intrinsics, `asm!`,
+  `#[target_feature]`, `is_*_feature_detected!`, CPUID and CPU-model checks.
+  Register kernels in `linalg/src/routines.rs` (`Func`, `submit_routine!`) and
+  reach them through the registry; ask linalg (ISA, cache info) for tuning
+  choices. Core and the crates above it carry no `cfg(target_arch)` and no
+  `tract_linalg::<arch>::` path. Platform APIs (clock, threads) and test-only
+  gates are exempt.
 - No abstraction beyond the task — three similar lines beat a premature helper.
 - Bool knobs default to `false`: a behaviour that is on by default gets an
   opt-out named `TRACT_DISABLE_*`. Numeric knobs are tuning values: they default

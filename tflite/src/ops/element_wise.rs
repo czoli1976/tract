@@ -2,16 +2,19 @@ use crate::registry::{DeserOp, Registry};
 use crate::ser::{BuiltinOp, SubgraphBuilder};
 use crate::tflite::{
     AbsOptions, AbsOptionsArgs, BuiltinOperator, BuiltinOptions, CosOptions, CosOptionsArgs,
-    ExpOptions, ExpOptionsArgs, HardSwishOptions, HardSwishOptionsArgs, LeakyReluOptions,
-    LeakyReluOptionsArgs, LogicalNotOptions, LogicalNotOptionsArgs, SquareOptions,
-    SquareOptionsArgs,
+    ExpOptions, ExpOptionsArgs, GeluOptions, GeluOptionsArgs, HardSwishOptions,
+    HardSwishOptionsArgs, LeakyReluOptions, LeakyReluOptionsArgs, LogicalNotOptions,
+    LogicalNotOptionsArgs, SquareOptions, SquareOptionsArgs,
 };
 use tract_core::internal::*;
 use tract_core::ops::cast::Cast;
 use tract_core::ops::element_wise::ElementWiseOp;
 use tract_core::ops::logic::{not, Not};
 use tract_core::ops::math::*;
+use tract_core::ops::nn::gelu_approximate::gelu_approximate;
+use tract_core::ops::nn::gelu_exact::gelu_exact;
 use tract_core::ops::nn::{hard_swish, leaky_relu, sigmoid, HardSwish, LeakyRelu, Sigmoid};
+use tract_core::ops::nn::{GeluApproximate, GeluExact};
 
 pub fn register_all(reg: &mut Registry) {
     reg.reg_to_tflite(ser);
@@ -22,6 +25,7 @@ pub fn register_all(reg: &mut Registry) {
     reg.reg_to_tract(BuiltinOperator::COS, |op| deser(op, cos()));
     reg.reg_to_tract(BuiltinOperator::EXP, |op| deser(op, exp()));
     reg.reg_to_tract(BuiltinOperator::FLOOR, |op| deser(op, floor()));
+    reg.reg_to_tract(BuiltinOperator::GELU, de_gelu);
     reg.reg_to_tract(BuiltinOperator::HARD_SWISH, |op| deser(op, hard_swish()));
     reg.reg_to_tract(BuiltinOperator::LEAKY_RELU, de_leaky_relu);
     reg.reg_to_tract(BuiltinOperator::LOG, |op| deser(op, ln()));
@@ -36,6 +40,7 @@ pub fn register_all(reg: &mut Registry) {
 }
 
 fn deser(op: &mut DeserOp, ew: ElementWiseOp) -> TractResult<TVec<OutletId>> {
+    op.ensure_inputs(1)?;
     op.ctx.target.wire_node(op.prefix, ew, op.inputs)
 }
 
@@ -49,8 +54,9 @@ pub(super) fn deser_with_output_type(
 ) -> TractResult<TVec<OutletId>> {
     use tract_core::ops::cast::wire_cast;
     use tract_core::ops::quant::{quantize_linear_i8, quantize_linear_u8, DequantizeLinearF32};
+    op.ensure_inputs(1)?;
     let input_dt = op.ctx.target.outlet_fact(op.inputs[0])?.datum_type;
-    let output_dt = op.output_facts[0].datum_type;
+    let output_dt = op.output_fact(0)?.datum_type;
     if !input_dt.is_quantized() {
         return deser(op, ew);
     }
@@ -74,12 +80,20 @@ pub(super) fn deser_with_output_type(
 }
 
 fn de_cast(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
-    let to = op.output_facts[0].datum_type;
+    op.ensure_inputs(1)?;
+    let to = op.output_fact(0)?.datum_type;
     op.ctx.target.wire_node(op.prefix, Cast { to }, op.inputs)
+}
+
+fn de_gelu(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
+    let options = builtin!(op, builtin_options_as_gelu_options);
+    let gelu = if options.approximate() { gelu_approximate(false) } else { gelu_exact() };
+    deser_with_output_type(op, gelu)
 }
 
 fn de_leaky_relu(op: &mut DeserOp) -> TractResult<TVec<OutletId>> {
     let options = builtin!(op, builtin_options_as_leaky_relu_options);
+    op.ensure_inputs(1)?;
     op.ctx.target.wire_node(op.prefix, leaky_relu(options.alpha()), op.inputs)
 }
 
@@ -113,6 +127,17 @@ fn ser(
             &[input],
             &[output],
             BuiltinOp::new(47, 1, BuiltinOperator::EXP, BuiltinOptions::ExpOptions),
+            options.as_union_value(),
+        )
+    } else if (*op.0).is::<GeluExact>()
+        || (*op.0).downcast_ref::<GeluApproximate>().is_some_and(|gelu| !gelu.fast_impl)
+    {
+        let approximate = (*op.0).is::<GeluApproximate>();
+        let options = GeluOptions::create(builder.fb(), &GeluOptionsArgs { approximate });
+        builder.write_op_with_options(
+            &[input],
+            &[output],
+            BuiltinOp::new(127, 1, BuiltinOperator::GELU, BuiltinOptions::GeluOptions),
             options.as_union_value(),
         )
     } else if (*op.0).is::<HardSwish>() {
@@ -176,12 +201,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn gelu_survives_a_tflite_round_trip() -> TractResult<()> {
+        let x = tensor1(&[-3f32, -1., 0., 0.5, 2.]);
+        for (gelu, expected) in [
+            (gelu_exact(), [-0.004049694f32, -0.15865525, 0., 0.34573123, 1.9544997]),
+            (gelu_approximate(false), [-0.003637392f32, -0.15880801, 0., 0.345714, 1.9545977]),
+        ] {
+            let mut model = TypedModel::default();
+            let source = model.add_source("x", f32::fact([5usize]))?;
+            let output = model.wire_node("gelu", gelu, &[source])?;
+            model.select_output_outlets(&output)?;
+            let mut buf = vec![];
+            crate::tflite().write(&model, &mut buf)?;
+            let model = crate::tflite().model_for_read(&mut &*buf)?;
+            let output = model.into_runnable()?.run(tvec!(x.clone().into_tvalue()))?;
+            output[0].close_enough(&tensor1(&expected), Approximation::Custom(1e-6, 1e-6, 0.0))?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn quantized_activations() -> TractResult<()> {
         for (bytes, expected) in [
             (include_bytes!("../../testdata/relu.tflite").as_slice(), [-8, -8, 0, 24]),
             (include_bytes!("../../testdata/relu6.tflite").as_slice(), [-8, -8, 0, 16]),
             (include_bytes!("../../testdata/tanh.tflite").as_slice(), [-123, 0, 123, 127]),
             (include_bytes!("../../testdata/logistic.tflite").as_slice(), [-97, 0, 97, 127]),
+            (include_bytes!("../../testdata/gelu.tflite").as_slice(), [-101, -100, 127, 127]),
+            (include_bytes!("../../testdata/gelu_tanh.tflite").as_slice(), [-100, -100, 127, 127]),
         ] {
             let model = crate::tflite().model_for_read(&mut &*bytes)?;
             let x = tensor1(&[-4i8, 0, 4, 16])

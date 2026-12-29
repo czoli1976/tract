@@ -3,6 +3,7 @@ use std::ops::Deref;
 
 use tract_itertools::{izip, multiunzip};
 use tract_linalg::block_quant::PackedBlockQuantFormat;
+use tract_linalg::mmm::StoreAxis;
 
 use super::*;
 use crate::ops::cast::cast;
@@ -31,8 +32,8 @@ fn merge_same_role_axes_rule(
     node_name: &str,
     op: &EinSum,
 ) -> TractResult<Option<TypedModelPatch>> {
-    // Only handle 2-input EinSums (matmul-like)
-    rule_if!(node.inputs.len() == 2);
+    // Only handle matmul-like EinSums, quantized or not.
+    rule_if!(node.inputs.len() == 2 || op.quantized && node.inputs.len() == 9);
 
     // Compute role signature for each axis: (in_input_0, in_input_1, in_output)
     type Role = (bool, bool, bool);
@@ -48,6 +49,10 @@ fn merge_same_role_axes_rule(
     let a_order: Vec<char> = op.axes.axes(InOut::In(0)).map(|a| a.repr).collect();
     let b_order: Vec<char> = op.axes.axes(InOut::In(1)).map(|a| a.repr).collect();
     let c_order: Vec<char> = op.axes.axes(InOut::Out(0)).map(|a| a.repr).collect();
+    // The bias and the quantization parameters.
+    let other_orders: Vec<Vec<char>> = (2..node.inputs.len())
+        .map(|slot| op.axes.axes(InOut::In(slot)).map(|a| a.repr).collect())
+        .collect();
 
     // Per-input shapes, used both to reject broadcast merges and to gauge
     // whether a merge earns its reshape / axis-permute cost.
@@ -134,14 +139,15 @@ fn merge_same_role_axes_rule(
         // Decline merges that combine fewer than two non-unit axes: they don't
         // shrink the matmul loop count, they only add reshapes / a MoveAxis.
         let worth_merging = group.iter().filter(|c| is_non_unit(c)).count() >= 2;
-        if !dims_match || !worth_merging {
+        let read_by_others = group.iter().any(|c| other_orders.iter().any(|o| o.contains(c)));
+        if !dims_match || !worth_merging || read_by_others {
             best_group = None;
         }
     }
 
     if let Some(group) = best_group {
         // Found a mergeable group. Emit the patch.
-        let output_shape = super::eval::output_shape(&op.axes, &input_shapes)?;
+        let output_shape = super::eval::output_shape(&op.axes, &input_shapes[..2])?;
 
         let drop_set: Vec<char> = group[1..].to_vec();
 
@@ -191,10 +197,10 @@ fn merge_same_role_axes_rule(
         }
 
         // Rebuild EinSum formula with adjusted output and dropped axes
-        let in0: String = a_order.iter().collect();
-        let in1: String = b_order.iter().collect();
+        let inputs = [&a_order, &b_order].into_iter().chain(&other_orders);
+        let inputs = inputs.map(|order| order.iter().collect::<String>()).join(",");
         let out: String = adjusted_c_order.iter().collect();
-        let expr = format!("{in0},{in1}->{out}");
+        let expr = format!("{inputs}->{out}");
         let mut new_axes: AxesMapping = expr.parse()?;
         for &drop in &drop_set {
             new_axes = new_axes.remove_axis(drop)?;
@@ -251,6 +257,8 @@ fn merge_same_role_axes_rule(
         patch.shunt_outside(model, node.id.into(), result[0])?;
         return Ok(Some(patch));
     }
+
+    rule_if!(!op.quantized);
 
     // Second pass: look for same-role pairs separated by exactly one k-like axis
     // in a single input. Insert a MoveAxis to push the separator to the end.
@@ -412,6 +420,9 @@ pub struct EinSumMatMul {
     pub n: TDim,
 }
 
+/// Below this many items along an axis, tile padding costs more than a scattered store.
+const MIN_STORE_VECTOR: i64 = 16;
+
 impl EinSumMatMul {
     pub fn m_axis(&self) -> &Axis {
         self.op.axes.axis(self.m_axis).unwrap()
@@ -439,6 +450,30 @@ impl EinSumMatMul {
     }
     pub fn c_n(&self) -> Option<usize> {
         self.n_axis().outputs[0].first().cloned()
+    }
+
+    /// Whether to swap the operands so that C is contiguous along the axis the kernels store
+    /// vectors to, `None` where they have no preference or C is contiguous along neither axis.
+    fn store_orientation(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+        compute_dt: DatumType,
+    ) -> Option<bool> {
+        let prefer = tract_linalg::MmmDispatch::native().store_preference(compute_dt)?;
+        if self.m.as_i64()? < MIN_STORE_VECTOR || self.n.as_i64()? < MIN_STORE_VECTOR {
+            return None;
+        }
+        if self.k.as_i64()? as usize > prefer.max_k {
+            return None;
+        }
+        let (wanted, other) = match prefer.axis {
+            StoreAxis::M => (self.c_m(), self.c_n()),
+            StoreAxis::N => (self.c_n(), self.c_m()),
+        };
+        let shape = &model.outlet_fact(node.id.into()).ok()?.shape;
+        let inner = Some((0..shape.rank()).rev().find(|&ax| !shape[ax].is_one())?);
+        (inner == wanted || inner == other).then(|| inner == other)
     }
 
     fn new(
@@ -542,6 +577,8 @@ impl TypedOp for EinSumMatMul {
             false
         } else if b.datum_type == DatumType::BF16 && !both_bf16 {
             true
+        } else if let Some(transpose) = self.store_orientation(model, node, compute_dt) {
+            transpose
         } else if self.m == self.n {
             // Either side fits the kernel equally, so keep the constant on A: it
             // is packed once at load, while a dynamic A is packed every call.
@@ -1092,5 +1129,35 @@ fn bf16_runnable(activation: DatumType) -> bool {
         dispatch.preferred(&query, &suitable).is_some()
     } else {
         !suitable.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// Two axes of the output are not merged if a bias has only one of them.
+    #[test]
+    fn quantized_product_with_a_bias_along_one_axis() -> TractResult<()> {
+        let mut model = TypedModel::default();
+        let a = Tensor::from_shape(&[3, 5, 8], &(0..120).map(|i| i as i8).collect_vec())?;
+        let b = Tensor::from_shape(&[8, 4], &(0..32).map(|i| (i * 5) as u8 as i8).collect_vec())?;
+        let mut inputs = tvec!(model.add_source("a", i8::fact([3, 5, 8]))?);
+        inputs.push(model.add_const("b", b)?);
+        inputs.push(model.add_const("bias", tensor1(&[1000i32, 20_000, 300_000]))?);
+        for ix in 0..3 {
+            inputs.push(model.add_const(format!("zero_point.{ix}"), tensor0(0i32))?);
+            inputs.push(model.add_const(format!("scale.{ix}"), tensor0(1f32))?);
+        }
+        let axes = "abk,kc,a,,,,,,->abc".parse()?;
+        let dt = i32::datum_type();
+        let op = EinSum { axes, compute_dt: Some(dt), out_dt: dt, quantized: true };
+        let c = model.wire_node("c", op, &inputs)?;
+        model.select_output_outlets(&c)?;
+        let a = tvec!(a.into_tvalue());
+        let expected = model.clone().into_runnable()?.run(a.clone())?;
+        let found = model.into_optimized()?.into_runnable()?.run(a)?;
+        ensure!(expected == found);
+        Ok(())
     }
 }

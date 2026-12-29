@@ -7,7 +7,7 @@ use crate::ops::math::PowConst;
 use crate::ops::math::Square;
 
 use tract_data::half::f16;
-use tract_linalg::routines::Func;
+use tract_linalg::routines::{GELU_F16, GELU_F32};
 
 fn gelu_approx_f32(x: f32, pow: i32) -> f32 {
     let sqrt_2_over_pi = (2.0 / std::f32::consts::PI).sqrt();
@@ -16,11 +16,15 @@ fn gelu_approx_f32(x: f32, pow: i32) -> f32 {
 
 element_wise!(gelu_approximate, GeluApproximate { fast_impl: bool },
     [f16] => |op, xs| {
-        let pow = if op.fast_impl { 2 } else { 3 };
-        xs.iter_mut().for_each(|x| {
-            *x = f16::from_f32(gelu_approx_f32(x.to_f32(), pow));
-        });
-        Ok(())
+        if op.fast_impl {
+            xs.iter_mut().for_each(|x| {
+                *x = f16::from_f32(gelu_approx_f32(x.to_f32(), 2));
+            });
+            Ok(())
+        } else {
+            GELU_F16.ew().run(xs);
+            Ok(())
+        }
     },
     [f32] => |op, xs| {
         if op.fast_impl {
@@ -31,7 +35,8 @@ element_wise!(gelu_approximate, GeluApproximate { fast_impl: bool },
             Ok(())
         } else {
             // pow=3 canonical path: linalg NEON kernel composes with tanh.
-            Func::Gelu.ew_f32()?.run(xs)
+            GELU_F32.ew().run(xs);
+            Ok(())
         }
     };
     cost: |dt| {tvec!((Cost::FMA(dt), 15))}
@@ -83,10 +88,16 @@ fn close(a: f32, b: f32) -> bool {
     (a - b).abs() <= 1e-5 * b.abs()
 }
 
-/// [`close`], widened to the rounding of a BF16 constant: exporters write the coefficients as f32
-/// literals that land in the graph rounded to BF16.
+/// [`close`], widened to the rounding of a BF16 or F16 constant: exporters write the coefficients
+/// as f32 literals that land in the graph rounded to the narrow type, and the product of two of
+/// them rounds twice.
 fn close_coefficient(dt: DatumType, a: f32, b: f32) -> bool {
-    if dt == DatumType::BF16 { (a - b).abs() <= b.abs() / 256.0 } else { close(a, b) }
+    let tolerance = match dt {
+        DatumType::BF16 => 1.0 / 256.0,
+        DatumType::F16 => 1.0 / 512.0,
+        _ => 1e-5,
+    };
+    (a - b).abs() <= tolerance * b.abs()
 }
 
 /// The other operand of an `Add` whose one operand is the uniform constant `konst`.

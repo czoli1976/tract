@@ -67,6 +67,7 @@ pub use half;
 pub mod knobs;
 
 mod blob;
+pub mod buffer_cache;
 mod datum;
 mod dim;
 pub mod dyn_eq;
@@ -74,6 +75,7 @@ mod exotic;
 pub mod npy;
 #[cfg(feature = "npz")]
 pub mod npz;
+pub mod precision;
 mod scatter;
 mod tensor;
 pub mod ulp;

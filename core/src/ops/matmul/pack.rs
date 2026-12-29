@@ -84,16 +84,24 @@ crate::declare_knob!(
     prepare TRACT_LAZY_PACK_MIN_BYTES,
     usize,
     default_lazy_pack_min_bytes(),
-    "Runtime A operand bytes from which a matmul packs panel by panel inside the kernel loop rather than up front, read when the matmul is lowered. Defaults to one core's share of L2, or never when that share is under 512 KiB or unknown."
+    "Runtime A operand bytes from which a matmul packs panel by panel inside the kernel loop rather than up front, read when the matmul is lowered. Defaults to one core's share of L2 (an eighth of it on x86_64), or never when that share is under 512 KiB or unknown."
 );
 
 /// One core's share of L2, below which an eager pack stays in cache and costs no memory
 /// round trip. Cores with less than 512 KiB of it, the in-order and cluster-shared-L2
-/// parts, run strided panel packs slower than one eager pass and never pack lazily.
+/// parts, run strided panel packs slower than one eager pass and never pack lazily. x86_64
+/// cores pack lazily from an eighth of it: their eager pack of an operand of a few hundred KiB
+/// already costs more than the strided panel reads.
 fn default_lazy_pack_min_bytes() -> usize {
     let info = tract_linalg::cache::cache_info();
     let share = info.l2 / info.l2_sharers.max(1);
-    if share < 512 << 10 { usize::MAX } else { share }
+    if share < 512 << 10 {
+        usize::MAX
+    } else if tract_linalg::isa::native().arch() == Some(tract_linalg::isa::Arch::X86_64) {
+        share / 8
+    } else {
+        share
+    }
 }
 
 crate::declare_knob!(
@@ -218,6 +226,9 @@ impl TypedOp for OptMatMulPack {
         match self.mode_picker {
             ModePicker::Single => ensure!(self.packers.len() == 1),
             ModePicker::VecVsMat => ensure!(self.packers.len() == 2),
+            ModePicker::ConvSpatial { ref kernels, .. } => {
+                ensure!(self.packers.len() == kernels.len())
+            }
         }
         let k = inputs[0].shape[self.k_axis].clone();
         let mn = inputs[0].shape[self.mn_axis].clone();
@@ -385,7 +396,8 @@ impl OptMatMulPack {
         if tensor.shape() != &*output_shape {
             return Ok(None);
         }
-        let Some(storage) = tensor.storage_as_mut::<PackedMatrixStorage>() else {
+        // SAFETY: a PackedMatrixStorage never exposes plain bytes.
+        let Some(storage) = (unsafe { tensor.storage_as_mut::<PackedMatrixStorage>() }) else {
             return Ok(None);
         };
         let fits = |value: &mut Box<dyn MMMInputValue>| {

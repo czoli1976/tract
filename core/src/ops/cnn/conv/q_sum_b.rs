@@ -1,6 +1,9 @@
 use crate::internal::*;
 use tract_linalg::mmm::{MMMInputValue, PackedMatrixStorage};
 use tract_linalg::pack::PackedI8K4;
+use tract_linalg::routines::PANEL_SUM_I8;
+use tract_linalg::routines::PANEL_SUM_U8;
+use tract_linalg::routines::PanelSum;
 use tract_ndarray::prelude::*;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -59,8 +62,8 @@ impl QSumB {
                 let output_slice = output_view.as_slice_mut().unwrap();
                 let payload = storage.value_at(&[b, g]);
                 match self.dt.unquantized() {
-                    DatumType::I8 => self.eval_t::<i8>(payload, output_slice)?,
-                    DatumType::U8 => self.eval_t::<u8>(payload, output_slice)?,
+                    DatumType::I8 => Self::eval_t(payload, output_slice, PANEL_SUM_I8.best_here())?,
+                    DatumType::U8 => Self::eval_t(payload, output_slice, PANEL_SUM_U8.best_here())?,
                     dt => bail!("Unsupported input type in quantized operation ({:?})", dt),
                 }
             }
@@ -68,10 +71,10 @@ impl QSumB {
         Ok(tvec!(output.into_tvalue()))
     }
 
-    fn eval_t<T: Datum + tract_num_traits::AsPrimitive<i32>>(
-        &self,
+    fn eval_t<T: Datum>(
         input: &dyn MMMInputValue,
         output: &mut [i32],
+        sum: PanelSum<T>,
     ) -> TractResult<()> {
         let (r, k, n) = (input.format().r(), input.k(), input.mn());
         // PackedI8K4 is K=4-inner: element (ik, ir) at (ik/4)*r*4 + ir*4 + ik%4,
@@ -79,26 +82,13 @@ impl QSumB {
         let is_k4 = input.format().downcast_ref::<PackedI8K4>().is_some();
         let panel_len = if is_k4 { r * k.div_ceil(4) * 4 } else { r * k };
         let panels = n.divceil(r);
+        let mut acc = vec![0i32; r];
         for ipanel in 0..panels {
             let panel = input.panel_bytes(ipanel, None)?;
             let panel: &[T] = unsafe { std::slice::from_raw_parts(panel as *const T, panel_len) };
-            let mut vec = vec![0i32; r];
-            if is_k4 {
-                for ik in 0..k {
-                    let kbase = (ik / 4) * r * 4 + ik % 4;
-                    for ir in 0..r {
-                        vec[ir] += panel[kbase + ir * 4].as_();
-                    }
-                }
-            } else {
-                for ik in 0..k {
-                    for ir in 0..r {
-                        vec[ir] += panel[ik * r + ir].as_();
-                    }
-                }
-            }
+            sum(panel, r, k, is_k4, &mut acc);
             let len = r.min(n - r * ipanel);
-            output[r * ipanel..][..len].copy_from_slice(&vec[..len]);
+            output[r * ipanel..][..len].copy_from_slice(&acc[..len]);
         }
         Ok(())
     }

@@ -9,8 +9,11 @@ mod hardswish;
 mod leaky_relu;
 mod ln;
 mod max;
+mod max_pool;
 mod min;
+mod nearest_upsample;
 mod panel_extract;
+mod panel_sum;
 mod rms_norm;
 mod silu;
 mod silu_fused;
@@ -18,29 +21,65 @@ mod softmax_rows;
 mod sum;
 mod unicast;
 
+#[cfg(target_arch = "aarch64")]
 pub use act_f16::arm64simd_sigmoid_f16_4n;
+#[cfg(target_arch = "aarch64")]
 pub use act_f16::arm64simd_silu_f16_4n;
+#[cfg(target_arch = "aarch64")]
 pub use act_f16::arm64simd_silu_f16_lut_8n;
+#[cfg(target_arch = "aarch64")]
+pub use act_f16::arm64simd_sum_f16_f32;
+#[cfg(target_arch = "aarch64")]
 pub use act_f16::arm64simd_tanh_f16_4n;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use act_f16::cvt_f16_to_f32;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use act_f16::cvt_f32_to_f16;
+#[cfg(target_arch = "aarch64")]
 pub use by_scalar::*;
+#[cfg(target_arch = "aarch64")]
 pub use depthwise::depthwise_c_f32 as arm64simd_depthwise_c_f32;
+#[cfg(target_arch = "aarch64")]
+pub use depthwise::depthwise_rows_f32 as arm64simd_depthwise_rows_f32;
+#[cfg(target_arch = "aarch64")]
 pub use depthwise::depthwise_w_f32 as arm64simd_depthwise_w_f32;
+#[cfg(target_arch = "aarch64")]
 pub use exp::arm64simd_exp_f32_16n;
+#[cfg(target_arch = "aarch64")]
 pub use gelu::arm64simd_gelu_f32_4n;
+#[cfg(target_arch = "aarch64")]
 pub use gelu_fused::arm64simd_gelu_f32_4n_fused;
+#[cfg(target_arch = "aarch64")]
 pub use hardswish::arm64simd_hardswish_f32_8n;
+#[cfg(target_arch = "aarch64")]
 pub use leaky_relu::arm64simd_leaky_relu_f32_8n;
+#[cfg(target_arch = "aarch64")]
 pub use ln::arm64simd_ln_f32_16n;
+#[cfg(target_arch = "aarch64")]
 pub use max::arm64simd_max_f32_16n;
+#[cfg(target_arch = "aarch64")]
+pub use max_pool::max_pool_2x2_planes_f16 as arm64simd_max_pool_2x2_planes_f16;
+#[cfg(target_arch = "aarch64")]
+pub use max_pool::max_pool_2x2_valid_f32 as arm64simd_max_pool_2x2_valid_f32;
+#[cfg(target_arch = "aarch64")]
 pub use min::arm64simd_min_f32_16n;
+#[cfg(target_arch = "aarch64")]
+pub use nearest_upsample::arm64simd_nearest_upsample_w2_f16;
+#[cfg(target_arch = "aarch64")]
+pub use nearest_upsample::arm64simd_nearest_upsample_w2_f32;
+#[cfg(target_arch = "aarch64")]
+pub use panel_sum::arm64simd_panel_sum_i8;
+#[cfg(target_arch = "aarch64")]
+pub use panel_sum::arm64simd_panel_sum_u8;
+#[cfg(target_arch = "aarch64")]
 pub use rms_norm::rms_norm_f32 as arm64simd_rms_norm_f32;
+#[cfg(target_arch = "aarch64")]
 pub use silu::arm64simd_silu_f32_4n;
+#[cfg(target_arch = "aarch64")]
 pub use silu_fused::arm64simd_silu_f32_4n_fused;
+#[cfg(target_arch = "aarch64")]
 pub use sum::arm64simd_sum_f32_16n;
+#[cfg(target_arch = "aarch64")]
 pub use unicast::*;
 
 use crate::block_quant::{PackedBlockQuantFormat, Q2_0_T, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0};
@@ -170,6 +209,16 @@ MMMExternKernel!(aarch64; arm64simd_mmm_i32_64x1<i32>(64, 1)@(16, 1)
    store(i8)
 );
 
+// SDOT variant of the n=1 int8 kernel. Same 64x1 tile as the SMLAL kernel,
+// with the K=4-inner PackedI8K4 layout the 8x8 SDOT kernel already uses.
+#[cfg(tract_arm64_dotprod)]
+MMMExternKernel!(aarch64; arm64simd_mmm_i32_64x1_dot<i32>(64, 1)@(16, 1)
+   isa(Aarch64DotProd)
+   packing[1] = i8i8 => |k| k.with_packing(crate::pack::PackedI8K4::new(64), crate::pack::PackedI8K4::new(1));
+
+   store(i8)
+);
+
 routine_ew_extern!(aarch64; Tanh, f32, arm64simd_tanh_f32_4n, 4, 4);
 routine_ew_extern!(aarch64; Sigmoid, f32, arm64simd_sigmoid_f32_4n, 4, 4);
 
@@ -187,8 +236,11 @@ mod tests {
     fn bf16_activations_run_on_bfdot() -> TractResult<()> {
         let isa = crate::isa::native();
         let matrix_unit = isa.has(Isa::Aarch64Sme) || isa.has(Isa::Aarch64AppleAmx);
-        let sve_bf16 = cfg!(tract_sve_bf16) && isa.has(Isa::Aarch64Sve2);
-        if !isa.has(Isa::Aarch64Bf16) || sve_bf16 {
+        #[cfg(tract_sve_bf16)]
+        if isa.has(Isa::Aarch64Sve2) && !crate::arm64::sve::is_neon_sized() {
+            return Ok(());
+        }
+        if !isa.has(Isa::Aarch64Bf16) {
             return Ok(());
         }
         let dispatch = crate::MmmDispatch::native();
@@ -250,5 +302,63 @@ mod tests {
                 .with_context(|| format!("n={n} {}", mmm.name()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, tract_arm64_dotprod))]
+mod sdot_n1_tests {
+    use super::*;
+    use crate::frame::mmm::kernel::MatMatMulKer;
+    use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+    use crate::isa::Isa;
+    use tract_data::internal::*;
+
+    fn values(len: usize, salt: usize) -> Vec<f32> {
+        (0..len).map(|i| ((i * 7 + salt) % 17) as f32 - 8.0).collect()
+    }
+
+    /// The frame passes the unpadded K, and a partial row panel still has to match the reference.
+    #[test]
+    fn sdot_64x1_frame_matches_reference() -> TractResult<()> {
+        if !arm64simd_mmm_i32_64x1_dot.runnable() {
+            return Ok(());
+        }
+        for (m, k) in [(64usize, 64usize), (64, 1), (64, 5), (65, 7), (1, 3), (128, 16), (70, 13)] {
+            let a = values(m * k, 1);
+            let b = values(k, 3);
+            PackedPackedProblem::frame(&*arm64simd_mmm_i32_64x1_dot, 1, m, 1, a, b)
+                .check()
+                .with_context(|| format!("i32 m={m} k={k}"))?;
+        }
+        // k=1 keeps the accumulator inside i8, so the byte store can be checked directly.
+        let a = values(65, 1);
+        let b = values(1, 3);
+        PackedPackedProblem::frame(&*arm64simd_mmm_i32_64x1_dot, 1, 65, 1, a, b)
+            .with_output_type(DatumType::I8)
+            .check()?;
+        Ok(())
+    }
+
+    /// The NEON tier picks the SDOT 64x1 when FEAT_DotProd is present. SVE2 names its own 64x1
+    /// at a higher precedence, and a host with vectors longer than the NEON ones keeps it.
+    #[test]
+    fn n1_int8_prefers_sdot_64x1() {
+        let isa = crate::isa::native();
+        if !isa.has(Isa::Aarch64DotProd) || !arm64simd_mmm_i32_64x1_dot.runnable() {
+            return;
+        }
+        let picked = crate::MmmDispatch::native()
+            .preferred_kernel(DatumType::I32, Some(64), Some(64), Some(1))
+            .expect("n=1 int8 kernel");
+        assert_eq!(picked.name(), n1_i32_kernel(&isa));
+    }
+
+    fn n1_i32_kernel(isa: &crate::isa::IsaSet) -> &'static str {
+        #[cfg(tract_sve)]
+        if isa.has(Isa::Aarch64Sve2) && !crate::arm64::sve::is_neon_sized() {
+            return super::super::sve::sve_mmm_i32_64x1.name.as_str();
+        }
+        let _ = isa;
+        arm64simd_mmm_i32_64x1_dot.name.as_str()
     }
 }

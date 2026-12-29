@@ -67,6 +67,12 @@ struct Bench {
     /// of the second pass, whose keep-best would undo the median.
     #[serde(default)]
     samples: Option<usize>,
+    /// Re-runs, each in a fresh child, of a run that fails (crash, non-zero exit,
+    /// timeout, no metrics) before it counts as failed: for a bench known to crash
+    /// now and then on some board. A run that fails every attempt is reported with
+    /// the last error.
+    #[serde(default)]
+    failure_retries: usize,
     /// Device keys (`--device`) this bench never runs on, e.g. a model too large for the box.
     #[serde(default)]
     skip_devices: Vec<String>,
@@ -294,8 +300,15 @@ const WASM_MODELS: &str = "/models";
 /// would skew evaltime, so coreutils `timeout` bounds it from outside, with the same 124
 /// exit.
 enum Child {
-    Native(PathBuf),
-    Wasm { module: PathBuf, models: PathBuf },
+    /// `spin_pool` runs the threaded variants on the spin pool instead of rayon.
+    Native {
+        exe: PathBuf,
+        spin_pool: bool,
+    },
+    Wasm {
+        module: PathBuf,
+        models: PathBuf,
+    },
 }
 
 impl Child {
@@ -305,7 +318,7 @@ impl Child {
 
     fn command(&self) -> Command {
         match self {
-            Child::Native(exe) => Command::new(exe),
+            Child::Native { exe, .. } => Command::new(exe),
             Child::Wasm { module, models } => {
                 let mut cmd = Command::new("timeout");
                 cmd.args(["180", "wasmtime", "run", "--dir"]);
@@ -324,7 +337,7 @@ pub(crate) fn command() -> clap::Command {
     )
 }
 
-pub fn handle(matches: &clap::ArgMatches) -> TractResult<()> {
+pub fn handle(matches: &clap::ArgMatches, spin_pool: bool) -> TractResult<()> {
     let params = BenchSuiteParams::from_arg_matches(matches)?;
     let manifest_path = params.manifest.as_deref().unwrap_or("benches.toml");
     let manifest: Manifest = toml::from_str(
@@ -365,7 +378,7 @@ pub fn handle(matches: &clap::ArgMatches) -> TractResult<()> {
             ensure!(!no_cache, "--wasm reads models from the cache, not from --no-cache");
             Child::Wasm { module: PathBuf::from(module), models: cache_dir.clone() }
         }
-        None => Child::Native(std::env::current_exe()?),
+        None => Child::Native { exe: std::env::current_exe()?, spin_pool },
     };
     let model_source = if child.is_wasm() {
         ModelSource::WasmPreopen
@@ -507,16 +520,18 @@ pub fn handle(matches: &clap::ArgMatches) -> TractResult<()> {
         for (runtime, variant, threads) in runs {
             eprintln!("  {} {}", bench.name, variant);
             let run = || {
-                run_one(
-                    &child,
-                    &staged.arg,
-                    staged.format,
-                    bench,
-                    runtime,
-                    &variant,
-                    threads,
-                    smoke,
-                )
+                retry_failed(bench.failure_retries, || {
+                    run_one(
+                        &child,
+                        &staged.arg,
+                        staged.format,
+                        bench,
+                        runtime,
+                        &variant,
+                        threads,
+                        smoke,
+                    )
+                })
             };
             let bench_samples = bench.samples.unwrap_or(1).max(samples);
             let outcome = if smoke {
@@ -736,6 +751,9 @@ fn run_one(
     }
     if let Some(n) = threads {
         cmd.args(["--threads", &n.to_string()]);
+        if matches!(child, Child::Native { spin_pool: true, .. }) {
+            cmd.arg("--spin-pool");
+        }
     }
     cmd.arg("--emit-jsonl");
     if bench.kind == Kind::Llm {
@@ -852,11 +870,18 @@ fn failure_reason(tail: &[String]) -> Option<String> {
     let error = plain.iter().rposition(|l| l.contains(" ERROR ")).map(|i| {
         let line = &plain[i];
         let message = line.find("] ").map_or(line.as_str(), |j| &line[j + 2..]);
-        let cause = plain[i + 1..]
+        let causes = plain[i + 1..]
             .iter()
+            .skip_while(|l| *l != "Caused by:")
+            .skip(1)
+            .take_while(|l| *l != "Stack backtrace:");
+        let numbered = causes
+            .clone()
             .filter_map(|l| l.split_once(": ").filter(|(n, _)| n.parse::<usize>().is_ok()))
             .map(|(_, c)| c)
-            .next_back();
+            .last();
+        // anyhow does not number a cause that is alone.
+        let cause = numbered.or_else(|| causes.map(String::as_str).next());
         match cause {
             Some(cause) => format!("{message}: {cause}"),
             None => message.to_string(),
@@ -917,6 +942,20 @@ fn sweep(
 /// [`crate::bench_common::run_id_of`].
 fn run_id(bench: &Bench, variant: &str) -> String {
     format!("{}.{}.{}", bench.kind.label(), bench.name, variant).replace('-', "_")
+}
+
+/// Call `run` until it succeeds, at most `1 + retries` times; the last error otherwise.
+fn retry_failed(
+    retries: usize,
+    run: impl Fn() -> TractResult<Vec<(String, f64)>>,
+) -> TractResult<Vec<(String, f64)>> {
+    let mut outcome = run();
+    for attempt in 1..=retries {
+        let Err(e) = &outcome else { break };
+        eprintln!("    failed, re-run {attempt}/{retries}: {e:#}");
+        outcome = run();
+    }
+    outcome
 }
 
 /// Run a single bench, then with expectations re-run it (a fresh child each time)
@@ -1006,8 +1045,11 @@ fn second_pass(
                 continue;
             }
         };
-        let run =
-            || run_one(child, &staged.arg, staged.format, bench, runtime, &variant, threads, false);
+        let run = || {
+            retry_failed(bench.failure_retries, || {
+                run_one(child, &staged.arg, staged.format, bench, runtime, &variant, threads, false)
+            })
+        };
         let outcome = if reference {
             bench_median(run, bench.samples.unwrap_or(1).max(samples))
         } else {
@@ -1513,6 +1555,13 @@ mod tests {
         assert_eq!(
             failure_reason(&chain).unwrap(),
             "Error at stage \"analyse\": Impossible to unify Val(7) with Val(3)."
+        );
+        let single_cause = lines(
+            "[2026-10-27T09:36:21Z ERROR tract] Evaluating #4 \"conv\" OptMatMul\n\nCaused by:\n    Kernel generic_f32_4x4 returned error 1\n\nStack backtrace:\n   0: anyhow::error::msg\n  24: _start",
+        );
+        assert_eq!(
+            failure_reason(&single_cause).unwrap(),
+            "Evaluating #4 \"conv\" OptMatMul: Kernel generic_f32_4x4 returned error 1"
         );
         assert_eq!(
             failure_reason(&lines("loading\nkilled by watchdog\n")).unwrap(),
