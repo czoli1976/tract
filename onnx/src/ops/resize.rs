@@ -186,10 +186,37 @@ fn runtime_resize_dims(
             Some(scale) => bail!(
                 "Resize axis {axis} has constant scale {scale} beside a runtime scale. Fold the scale tensor, or leave every non-1 axis runtime."
             ),
-            None => dims.push((axis, model.symbols.new_with_prefix("resize"))),
+            // Reuse `resize` / `resize_0` when the caller predeclared them on an
+            // input (RVM's recurrent maps). A later Resize that already has
+            // those symbols on a computed tensor gets a fresh name, so two
+            // runtime scales do not share an output length.
+            None => dims.push((axis, claim_resize_symbol(model, dims.len()))),
         }
     }
     Ok(dims)
+}
+
+/// First runtime axis is `resize`, the next is `resize_0`, matching the names
+/// `new_with_prefix("resize")` would mint on a fresh scope. A symbol that
+/// already exists is reused only while no computed tensor carries it, which is
+/// the window where model inputs were given that shape on purpose.
+fn claim_resize_symbol(model: &TypedModel, nth: usize) -> Symbol {
+    let preferred = if nth == 0 { "resize".to_string() } else { format!("resize_{}", nth - 1) };
+    if let Some(sym) = model.symbols.get(&preferred)
+        && !symbol_on_computed_tensor(model, &sym)
+    {
+        return sym;
+    }
+    model.symbols.new_with_prefix("resize")
+}
+
+fn symbol_on_computed_tensor(model: &TypedModel, sym: &Symbol) -> bool {
+    model.nodes().iter().any(|node| {
+        !node.inputs.is_empty()
+            && node.outputs.iter().any(|outlet| {
+                outlet.fact.shape.iter().any(|dim| dim.symbols().contains(sym))
+            })
+    })
 }
 
 fn partial_scales(model: &TypedModel, outlet: OutletId) -> TractResult<Vec<Option<f32>>> {

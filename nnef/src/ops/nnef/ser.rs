@@ -389,6 +389,8 @@ pub fn max_pool(
     node: &TypedNode,
     op: &ops::cnn::MaxPool,
 ) -> TractResult<Option<Arc<RValue>>> {
+    // stdlib `max_pool` expands to argmax_pool, which has no ceil_mode. Ceil
+    // pools are dumped as tract_core_max_pool, whose loader reads `ceil`.
     if matches!(op.pool_spec.padding, ops::cnn::PaddingSpec::ExplicitOnnxPool(_, _, true)) {
         return Ok(None);
     }

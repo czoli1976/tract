@@ -427,6 +427,29 @@ impl EvalOp for Resize {
 impl TypedOp for Resize {
     as_op!();
 
+    fn set_symbols(
+        &self,
+        _source: &TypedModel,
+        node: &TypedNode,
+        target: &mut TypedModel,
+        mapping: &HashMap<OutletId, OutletId>,
+        subs: &HashMap<Symbol, TDim>,
+    ) -> TractResult<TVec<OutletId>> {
+        let mut op = self.clone();
+        // Once every runtime length is a concrete value, the constant scale
+        // (folded by the loader for one camera size) owns the output shape.
+        // Leaving the symbols in place makes output_facts ignore that scale.
+        if !op.runtime_dims.is_empty()
+            && op.runtime_dims.iter().all(|(_, sym)| {
+                subs.get(sym).and_then(|dim| dim.to_i64().ok()).is_some()
+            })
+        {
+            op.runtime_dims.clear();
+        }
+        let inputs = node.inputs.iter().map(|i| mapping[i]).collect::<TVec<_>>();
+        target.wire_node(&node.name, op, &inputs)
+    }
+
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         if !self.runtime_dims.is_empty() {
             let mut shape: TVec<TDim> = inputs[0].shape.iter().cloned().collect();

@@ -161,7 +161,8 @@ fragment box(
     padding: (integer,integer)[] = [],
     stride: integer[] = [],
     dilation: integer[] = [],
-    normalize: logical = false )
+    normalize: logical = false,
+    ceil: logical = false )
 -> ( output: tensor<scalar> );
 
 fragment debox(
@@ -312,7 +313,8 @@ fragment max_pool_with_index(
     border: string = 'constant',
     padding: (integer,integer)[] = [],
     stride: integer[] = [],
-    dilation: integer[] = [] )
+    dilation: integer[] = [],
+    ceil: logical = false )
 -> ( output: tensor<scalar>, index: tensor<integer> )
 {
     index = argmax_pool(input, size = size, border = border, padding = padding, stride = stride, dilation = dilation);
@@ -325,10 +327,11 @@ fragment max_pool(
     border: string = 'constant',
     padding: (integer,integer)[] = [],
     stride: integer[] = [],
-    dilation: integer[] = [] )
+    dilation: integer[] = [],
+    ceil: logical = false )
 -> ( output: tensor<scalar> )
 {
-    output, index = max_pool_with_index(input, size = size, border = border, padding = padding, stride = stride, dilation = dilation);
+    output, index = max_pool_with_index(input, size = size, border = border, padding = padding, stride = stride, dilation = dilation, ceil = ceil);
 }
 
 fragment avg_pool(

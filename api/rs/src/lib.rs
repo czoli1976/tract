@@ -83,7 +83,9 @@ pub mod prelude {
 
 /// Creates an instance of an NNEF framework and parser that can be used to load and dump NNEF models.
 pub fn nnef() -> Result<Nnef> {
-    Ok(Nnef(tract_nnef::nnef()))
+    // tract_onnx_resize (a runtime downsample scale) lives in tract-onnx-opl.
+    // The registry is always linked; enabling it does not pull the ONNX parser.
+    Ok(Nnef(tract_nnef::nnef().with_onnx()))
 }
 
 #[cfg(feature = "onnx")]
@@ -133,6 +135,29 @@ impl Nnef {
     /// file or seekable, so it can be a browser's storage or several sources chained together.
     pub fn load_read(&self, mut reader: impl std::io::Read) -> Result<Model> {
         Ok(Model(self.0.model_for_read(&mut reader)?.into_decluttered()?))
+    }
+}
+
+impl Model {
+    /// Replace the model input `name` with a rank-1 f32 constant and drop that input.
+    ///
+    /// RVM's NNEF archive keeps `downsample_ratio` so one file serves every camera
+    /// size. The segmenter folds the ratio for the camera it is about to run.
+    pub fn plug_const_f32(&mut self, name: &str, values: &[f32]) -> Result<()> {
+        use tract_core::model::SpecialOps;
+        let id = self.0.node_id_by_name(name).with_context(|| format!("no node {name}"))?;
+        let old = tract_nnef::internal::OutletId::new(id, 0);
+        let tensor = tract_nnef::internal::tensor1(values);
+        let konst = self.0.add_const(format!("{name}/value"), tensor)?;
+        for node in self.0.nodes_mut() {
+            for input in node.inputs.iter_mut() {
+                if *input == old {
+                    *input = konst;
+                }
+            }
+        }
+        self.0.inputs.retain(|input| input.node != id);
+        Ok(())
     }
 }
 

@@ -674,7 +674,8 @@ pub fn max_pool_with_index(
     builder: &mut ModelBuilder,
     invocation: &ResolvedInvocation,
 ) -> TractResult<Value> {
-    wire_max_pool(builder, invocation, false, Some(i64::datum_type()))
+    let ceil = invocation.get_named_arg_as::<bool>(builder, "ceil")?.unwrap_or(false);
+    wire_max_pool(builder, invocation, ceil, Some(i64::datum_type()))
 }
 
 /// Wires a `MaxPool` from a `max_pool`-shaped invocation over NCHW.
@@ -714,7 +715,8 @@ pub fn wire_max_pool(
  */
 
 pub fn sum_pool(builder: &mut ModelBuilder, invocation: &ResolvedInvocation) -> TractResult<Value> {
-    wire_sum_pool(builder, invocation, false)
+    let ceil = invocation.get_named_arg_as::<bool>(builder, "ceil")?.unwrap_or(false);
+    wire_sum_pool(builder, invocation, ceil)
 }
 
 /// Wires a `SumPool` from a `box`-shaped invocation over NCHW.
